@@ -1,0 +1,699 @@
+//! The eframe application: input handling, state, and screen composition.
+
+pub mod draw;
+
+use crate::game::{GameState, PendingKind, Phase};
+use crate::keys::{Action, Keymap};
+use crate::net::{self, Link, NetEvent};
+use crate::protocol::{ClientMsg, ServerMsg, gametype, offer};
+use crate::tile::Tile;
+use egui::{Align2, Color32, FontId, Rect, pos2, vec2};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub name: String,
+    pub sx: char,
+    pub url: String,
+    pub replay: Option<String>,
+    pub replay_delay_ms: u64,
+    pub auto_join: Option<u8>,
+    pub autoplay: bool,
+    pub verbose: bool,
+}
+
+pub struct Preset {
+    pub key: u8,
+    pub label: &'static str,
+    pub lobby: u32,
+    pub game_type: u32,
+}
+
+pub const PRESETS: &[Preset] = &[
+    Preset { key: 1, label: "四麻 東風  一般 (喰断・赤あり)", lobby: 0, game_type: gametype::ONLINE },
+    Preset { key: 2, label: "四麻 東南  一般 (喰断・赤あり)", lobby: 0, game_type: gametype::ONLINE | gametype::HANCHAN },
+    Preset { key: 3, label: "四麻 東風  一般 速", lobby: 0, game_type: gametype::ONLINE | gametype::FAST },
+    Preset { key: 4, label: "三麻 東風  一般", lobby: 0, game_type: gametype::ONLINE | gametype::SANMA },
+    Preset { key: 5, label: "三麻 東南  一般", lobby: 0, game_type: gametype::ONLINE | gametype::SANMA | gametype::HANCHAN },
+    Preset { key: 7, label: "テスト対局  四麻 東風 (COM)", lobby: 0, game_type: gametype::FAST },
+    Preset { key: 8, label: "テスト対局  三麻 東風 (COM)", lobby: 0, game_type: gametype::SANMA },
+];
+
+#[derive(Clone, Debug)]
+pub enum Mode {
+    Normal,
+    RiichiSelect,
+    Menu { title: String, options: Vec<(String, ClientMsg)> },
+}
+
+pub struct App {
+    opts: Options,
+    keymap: Keymap,
+    link: Link,
+    game: GameState,
+    cursor: usize,
+    mode: Mode,
+    log: Vec<String>,
+    show_log: bool,
+    show_help: bool,
+    status: String,
+    connected: bool,
+    closed: Option<String>,
+    queued: Option<String>,
+    result_shown_at: Option<Instant>,
+    legal_cache: Vec<Tile>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> App {
+        install_fonts(&cc.egui_ctx);
+        let link = open_link(&opts, cc.egui_ctx.clone());
+        App {
+            opts,
+            keymap: Keymap::default(),
+            link,
+            game: GameState::default(),
+            cursor: 0,
+            mode: Mode::Normal,
+            log: Vec::new(),
+            show_log: false,
+            show_help: false,
+            status: "connecting…".into(),
+            connected: false,
+            closed: None,
+            queued: None,
+            result_shown_at: None,
+            legal_cache: Vec::new(),
+        }
+    }
+
+    fn push_log(&mut self, s: String) {
+        if self.opts.verbose {
+            eprintln!("{s}");
+        }
+        self.log.push(s);
+        if self.log.len() > 400 {
+            self.log.drain(0..100);
+        }
+    }
+
+    fn send(&mut self, msg: ClientMsg) {
+        self.link.send(msg);
+    }
+
+    /// Send an in-game action and stop showing the prompt for it.
+    fn act(&mut self, msg: ClientMsg) {
+        self.send(msg);
+        self.game.pending = None;
+        self.mode = Mode::Normal;
+    }
+
+    fn reconnect(&mut self, ctx: &egui::Context) {
+        self.link = open_link(&self.opts, ctx.clone());
+        self.game = GameState::default();
+        self.connected = false;
+        self.closed = None;
+        self.queued = None;
+        self.mode = Mode::Normal;
+        self.status = "connecting…".into();
+    }
+
+    fn handle_net(&mut self, ctx: &egui::Context) {
+        for ev in self.link.poll() {
+            match ev {
+                NetEvent::Connected => {
+                    self.connected = true;
+                    self.status = "connected".into();
+                    let msg = ClientMsg::Helo { name: self.opts.name.clone(), sx: self.opts.sx };
+                    self.send(msg);
+                }
+                NetEvent::Sent(frame) => self.push_log(format!(">> {frame}")),
+                NetEvent::Closed(why) => {
+                    self.closed = Some(why.clone());
+                    self.status = format!("disconnected: {why}");
+                    self.push_log(format!("-- closed: {why}"));
+                }
+                NetEvent::Received { raw, msg } => {
+                    self.push_log(format!("<< {raw}"));
+                    let Some(msg) = msg else { continue };
+                    self.game.apply(&msg);
+                    self.on_msg(&msg, ctx);
+                }
+            }
+        }
+    }
+
+    fn on_msg(&mut self, msg: &ServerMsg, _ctx: &egui::Context) {
+        match msg {
+            ServerMsg::Helo { uname, .. } => {
+                self.status = format!("logged in as {uname}");
+                if let Some(n) = self.opts.auto_join.take() {
+                    self.lobby_key(Action::Choice(n));
+                }
+            }
+            ServerMsg::Rejoin { t } => {
+                self.send(ClientMsg::Join { t: Some(t.clone()) });
+                self.status = "waiting for players…".into();
+            }
+            ServerMsg::Go { .. } => {
+                self.send(ClientMsg::Gok);
+                self.queued = None;
+                self.status = "game found".into();
+            }
+            ServerMsg::Taikyoku { .. } => self.send(ClientMsg::NextReady),
+            ServerMsg::Init(_) => {
+                self.cursor = self.game.hand.len();
+                self.mode = Mode::Normal;
+                self.result_shown_at = None;
+                self.status.clear();
+            }
+            ServerMsg::Draw { who: 0, .. } => {
+                self.cursor = self.game.hand.len();
+                self.mode = Mode::Normal;
+                self.legal_cache = self.game.riichi_discards();
+            }
+            ServerMsg::Naki { who: 0, .. } => {
+                self.cursor = self.game.hand.len().saturating_sub(1);
+                self.mode = Mode::Normal;
+            }
+            ServerMsg::Discard { offers, .. } | ServerMsg::Naki { offers, .. } if *offers != 0 => {
+                self.mode = Mode::Normal;
+            }
+            ServerMsg::Agari(_) | ServerMsg::Ryuukyoku(_) => {
+                self.result_shown_at = Some(Instant::now());
+                self.mode = Mode::Normal;
+            }
+            ServerMsg::Err { code } => self.status = format!("server error {code}"),
+            ServerMsg::Rehelo => self.status = "server asked for reconnect (REHELO)".into(),
+            _ => {}
+        }
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        let events = ctx.input(|i| i.events.clone());
+        let actions = self.keymap.actions_from_events(&events);
+        for a in actions {
+            if self.show_help {
+                self.show_help = false;
+                continue;
+            }
+            match a {
+                Action::ToggleLog => self.show_log = !self.show_log,
+                Action::Help => self.show_help = true,
+                Action::Quit if self.game.phase == Phase::Lobby || self.game.phase == Phase::GameOver || self.closed.is_some() => {
+                    self.send(ClientMsg::Bye);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                _ => self.dispatch(a, ctx),
+            }
+        }
+    }
+
+    fn dispatch(&mut self, a: Action, ctx: &egui::Context) {
+        // menus first
+        if let Mode::Menu { options, .. } = &self.mode {
+            match a {
+                Action::Choice(n) => {
+                    if let Some((_, msg)) = options.get(n as usize - 1) {
+                        let msg = msg.clone();
+                        self.act(msg);
+                    }
+                }
+                Action::Cancel => self.mode = Mode::Normal,
+                _ => {}
+            }
+            return;
+        }
+        match self.game.phase {
+            Phase::Lobby | Phase::Queued => self.lobby_key(a),
+            Phase::RoundEnd => {
+                if a == Action::Confirm {
+                    self.send(ClientMsg::NextReady);
+                    self.game.phase = Phase::Starting;
+                    self.status = "next round…".into();
+                }
+            }
+            Phase::GameOver => {
+                if a == Action::Confirm {
+                    self.send(ClientMsg::Bye);
+                    self.reconnect(ctx);
+                }
+            }
+            Phase::Starting => {}
+            Phase::Playing => self.play_key(a),
+        }
+    }
+
+    fn lobby_key(&mut self, a: Action) {
+        match a {
+            Action::Choice(n) if self.queued.is_none() && self.connected => {
+                if let Some(p) = PRESETS.iter().find(|p| p.key == n) {
+                    let t = format!("{},{}", p.lobby, p.game_type);
+                    self.send(ClientMsg::Join { t: Some(t.clone()) });
+                    self.queued = Some(p.label.to_string());
+                    self.game.phase = Phase::Queued;
+                    self.status = format!("queued: {}", p.label);
+                }
+            }
+            Action::Cancel if self.queued.is_some() => {
+                self.send(ClientMsg::Join { t: None });
+                self.queued = None;
+                self.game.phase = Phase::Lobby;
+                self.status = "queue cancelled".into();
+            }
+            _ => {}
+        }
+    }
+
+    fn play_key(&mut self, a: Action) {
+        let Some(pending) = self.game.pending.clone() else { return };
+        match pending.kind {
+            PendingKind::OurTurn { drawn } => self.turn_key(a, drawn, pending.offers),
+            PendingKind::Claim { tile, .. } => self.claim_key(a, tile, pending.offers),
+        }
+    }
+
+    fn selected_tile(&self) -> Option<Tile> {
+        if self.cursor < self.game.hand.len() { Some(self.game.hand[self.cursor]) } else { self.game.drawn }
+    }
+
+    fn turn_key(&mut self, a: Action, drawn: Option<Tile>, offers: u8) {
+        let n = self.game.hand.len();
+        let max = if drawn.is_some() { n } else { n.saturating_sub(1) };
+        let riichi_mode = matches!(self.mode, Mode::RiichiSelect);
+        match a {
+            Action::Left => self.cursor = self.cursor.saturating_sub(1).min(max),
+            Action::Right => self.cursor = (self.cursor + 1).min(max),
+            Action::First => self.cursor = 0,
+            Action::Last => self.cursor = max,
+            Action::SelectDrawn => self.cursor = max,
+            Action::Confirm | Action::Discard => {
+                let Some(t) = self.selected_tile() else { return };
+                if riichi_mode {
+                    if !self.legal_cache.iter().any(|l| l.kind() == t.kind()) {
+                        self.status = "その牌ではテンパイしません".into();
+                        return;
+                    }
+                    self.send(ClientMsg::Reach);
+                    self.game.riichi_pending = true;
+                }
+                self.act(ClientMsg::Discard(t));
+            }
+            Action::Tsumogiri => {
+                if let Some(d) = drawn {
+                    if riichi_mode && !self.legal_cache.iter().any(|l| l.kind() == d.kind()) {
+                        self.status = "その牌ではテンパイしません".into();
+                        return;
+                    }
+                    if riichi_mode {
+                        self.send(ClientMsg::Reach);
+                        self.game.riichi_pending = true;
+                    }
+                    self.act(ClientMsg::Discard(d));
+                }
+            }
+            Action::Riichi if offers & offer::RIICHI != 0 => {
+                if riichi_mode {
+                    self.mode = Mode::Normal;
+                } else {
+                    self.legal_cache = self.game.riichi_discards();
+                    self.mode = Mode::RiichiSelect;
+                    if let Some(first) = self.legal_cache.first().copied() {
+                        if !self.selected_tile().map(|t| self.legal_cache.iter().any(|l| l.kind() == t.kind())).unwrap_or(false) {
+                            self.cursor = self.game.hand.iter().position(|t| t.kind() == first.kind()).unwrap_or(max);
+                        }
+                    }
+                }
+            }
+            Action::Cancel => self.mode = Mode::Normal,
+            Action::Tsumo if offers & offer::TSUMO != 0 => self.act(ClientMsg::Tsumo),
+            Action::Kan if offers & offer::KAN != 0 => {
+                let options: Vec<(String, ClientMsg)> = self
+                    .game
+                    .kan_options()
+                    .into_iter()
+                    .map(|(closed, t)| {
+                        if closed {
+                            (format!("暗槓 {}", t.short()), ClientMsg::Ankan { hai: t })
+                        } else {
+                            (format!("加槓 {}", t.short()), ClientMsg::Kakan { hai: t })
+                        }
+                    })
+                    .collect();
+                self.offer_menu("カン", options);
+            }
+            Action::Kyuushu if offers & offer::KYUUSHU != 0 => self.act(ClientMsg::Kyuushu),
+            Action::Nuki if offers & offer::NUKI != 0 => {
+                if let Some(t) = self.game.all_tiles().into_iter().find(|t| t.kind() == 30) {
+                    self.act(ClientMsg::Nuki { hai: t });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn claim_key(&mut self, a: Action, tile: Tile, offers: u8) {
+        match a {
+            Action::Pass | Action::Cancel => self.act(ClientMsg::Pass),
+            Action::Ron if offers & offer::RON != 0 => self.act(ClientMsg::Ron),
+            Action::Pon if offers & offer::PON != 0 => {
+                let options = self
+                    .game
+                    .pon_options(tile)
+                    .into_iter()
+                    .map(|(a, b)| (format!("ポン {} {}", a.short(), b.short()), ClientMsg::Pon { hai0: a, hai1: b }))
+                    .collect();
+                self.offer_menu("ポン", options);
+            }
+            Action::Chi if offers & offer::CHI != 0 => {
+                let options = self
+                    .game
+                    .chi_options(tile)
+                    .into_iter()
+                    .map(|(a, b)| (format!("チー {} {}", a.short(), b.short()), ClientMsg::Chi { hai0: a, hai1: b }))
+                    .collect();
+                self.offer_menu("チー", options);
+            }
+            Action::Kan if offers & offer::KAN != 0 => self.act(ClientMsg::Daiminkan),
+            _ => {}
+        }
+    }
+
+    fn offer_menu(&mut self, title: &str, options: Vec<(String, ClientMsg)>) {
+        match options.len() {
+            0 => self.status = format!("{title}: 選択肢なし"),
+            1 => {
+                let msg = options[0].1.clone();
+                self.act(msg);
+            }
+            _ => self.mode = Mode::Menu { title: title.to_string(), options },
+        }
+    }
+
+    /// Test helper: play like the probe script does, after a short pause so the state is visible.
+    fn autoplay_step(&mut self) {
+        let Some(p) = self.game.pending.clone() else { return };
+        if p.since.elapsed() < Duration::from_millis(600) {
+            return;
+        }
+        match p.kind {
+            PendingKind::OurTurn { drawn } => {
+                if p.offers & offer::TSUMO != 0 {
+                    self.act(ClientMsg::Tsumo);
+                } else if let Some(t) = drawn.or_else(|| self.game.hand.last().copied()) {
+                    self.act(ClientMsg::Discard(t));
+                }
+            }
+            PendingKind::Claim { .. } => {
+                if p.offers & offer::RON != 0 {
+                    self.act(ClientMsg::Ron);
+                } else {
+                    self.act(ClientMsg::Pass);
+                }
+            }
+        }
+    }
+
+    fn hint_line(&self) -> String {
+        let k = |a: Action| self.keymap.keys_for(a);
+        let mut parts: Vec<String> = Vec::new();
+        match self.game.phase {
+            Phase::Lobby | Phase::Queued => {
+                if self.queued.is_some() {
+                    parts.push(format!("[{}] キャンセル", k(Action::Cancel)));
+                } else {
+                    parts.push("[1-8] 卓を選ぶ".into());
+                }
+                parts.push(format!("[{}] 終了", k(Action::Quit)));
+            }
+            Phase::RoundEnd | Phase::GameOver => parts.push(format!("[{}] 続ける", k(Action::Confirm))),
+            Phase::Starting => parts.push("開始待ち…".into()),
+            Phase::Playing => {
+                if let Mode::Menu { options, .. } = &self.mode {
+                    for (i, (label, _)) in options.iter().enumerate() {
+                        parts.push(format!("[{}] {label}", i + 1));
+                    }
+                    parts.push(format!("[{}] 戻る", k(Action::Cancel)));
+                } else if let Some(p) = &self.game.pending {
+                    let o = p.offers;
+                    match p.kind {
+                        PendingKind::OurTurn { .. } => {
+                            parts.push(format!("[{}] 移動", k(Action::Left) + "/" + &k(Action::Right)));
+                            parts.push(format!("[{}] 捨てる", k(Action::Confirm)));
+                            if self.game.drawn.is_some() {
+                                parts.push(format!("[{}] ツモ切り", k(Action::Tsumogiri)));
+                            }
+                            if o & offer::TSUMO != 0 {
+                                parts.push(format!("[{}] ツモ", k(Action::Tsumo)));
+                            }
+                            if o & offer::RIICHI != 0 {
+                                let on = matches!(self.mode, Mode::RiichiSelect);
+                                parts.push(format!("[{}] リーチ{}", k(Action::Riichi), if on { " (選択中)" } else { "" }));
+                            }
+                            if o & offer::KAN != 0 {
+                                parts.push(format!("[{}] カン", k(Action::Kan)));
+                            }
+                            if o & offer::KYUUSHU != 0 {
+                                parts.push(format!("[{}] 九種九牌", k(Action::Kyuushu)));
+                            }
+                            if o & offer::NUKI != 0 {
+                                parts.push(format!("[{}] 北抜き", k(Action::Nuki)));
+                            }
+                        }
+                        PendingKind::Claim { .. } => {
+                            if o & offer::RON != 0 {
+                                parts.push(format!("[{}] ロン", k(Action::Ron)));
+                            }
+                            if o & offer::PON != 0 {
+                                parts.push(format!("[{}] ポン", k(Action::Pon)));
+                            }
+                            if o & offer::CHI != 0 {
+                                parts.push(format!("[{}] チー", k(Action::Chi)));
+                            }
+                            if o & offer::KAN != 0 {
+                                parts.push(format!("[{}] カン", k(Action::Kan)));
+                            }
+                            parts.push(format!("[{}] スルー", k(Action::Pass)));
+                        }
+                    }
+                } else {
+                    parts.push("相手の番…".into());
+                }
+            }
+        }
+        parts.join("   ")
+    }
+
+    fn timer_fraction(&self) -> Option<f32> {
+        let p = self.game.pending.as_ref()?;
+        let (base, bank) = self.game.time_limit();
+        let total = (base + bank) as f32;
+        let el = p.since.elapsed().as_secs_f32();
+        Some(1.0 - el / total)
+    }
+
+    fn draw_lobby(&self, ui: &mut egui::Ui, rect: Rect) {
+        let p = ui.painter();
+        let fs = 20.0;
+        let mut y = rect.top() + rect.height() * 0.18;
+        p.text(pos2(rect.center().x, y), Align2::CENTER_CENTER, "天鳳", FontId::proportional(fs * 2.6), draw::TEXT);
+        y += fs * 3.0;
+        let who = if self.game.uname.is_empty() { self.opts.name.clone() } else { self.game.uname.clone() };
+        p.text(pos2(rect.center().x, y), Align2::CENTER_CENTER, format!("{who}   {}", self.status), FontId::proportional(fs * 0.9), draw::TEXT_DIM);
+        y += fs * 2.2;
+        for pr in PRESETS {
+            let col = if self.queued.as_deref() == Some(pr.label) { draw::CURSOR } else { draw::TEXT };
+            p.text(pos2(rect.center().x - fs * 9.0, y), Align2::LEFT_CENTER, format!("[{}]  {}", pr.key, pr.label), FontId::proportional(fs), col);
+            y += fs * 1.6;
+        }
+        if self.opts.replay.is_some() {
+            y += fs;
+            p.text(pos2(rect.center().x, y), Align2::CENTER_CENTER, "リプレイモード: どれかを選ぶと記録が再生されます", FontId::proportional(fs * 0.8), draw::TEXT_DIM);
+        }
+    }
+
+    fn draw_help(&self, ui: &mut egui::Ui, rect: Rect) {
+        let p = ui.painter();
+        let r = Rect::from_center_size(rect.center(), vec2(rect.width().min(620.0), rect.height().min(560.0)));
+        p.rect_filled(r, 10.0, Color32::from_rgba_unmultiplied(10, 25, 18, 240));
+        let fs = 17.0;
+        let mut y = r.top() + fs * 1.5;
+        let rows: Vec<(String, &str)> = vec![
+            (self.keymap.keys_for(Action::Left) + " / " + &self.keymap.keys_for(Action::Right), "手牌の選択を移動"),
+            (self.keymap.keys_for(Action::First) + " / " + &self.keymap.keys_for(Action::Last), "先頭 / 末尾へ"),
+            (self.keymap.keys_for(Action::SelectDrawn), "ツモ牌を選択"),
+            (self.keymap.keys_for(Action::Confirm), "選択牌を捨てる / 決定"),
+            (self.keymap.keys_for(Action::Tsumogiri), "ツモ切り"),
+            (self.keymap.keys_for(Action::Riichi), "リーチ (選択モード切替)"),
+            (self.keymap.keys_for(Action::Tsumo), "ツモ和了"),
+            (self.keymap.keys_for(Action::Ron), "ロン"),
+            (self.keymap.keys_for(Action::Pon), "ポン"),
+            (self.keymap.keys_for(Action::Chi), "チー"),
+            (self.keymap.keys_for(Action::Kan), "カン"),
+            (self.keymap.keys_for(Action::Pass), "スルー"),
+            (self.keymap.keys_for(Action::Kyuushu), "九種九牌"),
+            (self.keymap.keys_for(Action::Nuki), "北抜き (三麻)"),
+            ("1-9".into(), "メニュー / ロビーの選択"),
+            (self.keymap.keys_for(Action::Cancel), "キャンセル / 戻る"),
+            (self.keymap.keys_for(Action::ToggleLog), "通信ログ表示"),
+            (self.keymap.keys_for(Action::Help), "このヘルプ"),
+            (self.keymap.keys_for(Action::Quit), "終了 (ロビー時)"),
+        ];
+        p.text(pos2(r.center().x, y), Align2::CENTER_CENTER, "キー操作", FontId::proportional(fs * 1.4), draw::CURSOR);
+        y += fs * 2.0;
+        for (keys, what) in rows {
+            p.text(pos2(r.left() + fs * 1.5, y), Align2::LEFT_CENTER, keys, FontId::monospace(fs), draw::TEXT);
+            p.text(pos2(r.left() + fs * 10.0, y), Align2::LEFT_CENTER, what, FontId::proportional(fs), draw::TEXT_DIM);
+            y += fs * 1.35;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
+        self.handle_net(ctx);
+        self.handle_keys(ctx);
+
+        if self.opts.autoplay {
+            self.autoplay_step();
+        }
+        // auto-advance after a round result if the player walks away
+        if self.game.phase == Phase::RoundEnd {
+            if let Some(t) = self.result_shown_at {
+                if t.elapsed() > Duration::from_secs(if self.opts.autoplay { 3 } else { 30 }) {
+                    self.send(ClientMsg::NextReady);
+                    self.game.phase = Phase::Starting;
+                    self.result_shown_at = None;
+                }
+            }
+        }
+        if self.game.pending.is_some() || self.game.phase == Phase::RoundEnd {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+
+        if self.show_log {
+            egui::Panel::right("log").default_size(380.0).show(root, |ui| {
+                egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                    for line in &self.log {
+                        ui.add(egui::Label::new(egui::RichText::new(line).monospace().size(11.0)).wrap());
+                    }
+                });
+            });
+        }
+
+        egui::Panel::bottom("hints").show(root, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(self.hint_line()).size(15.0));
+            });
+            ui.horizontal(|ui| {
+                let mut s = self.status.clone();
+                if let Some(w) = &self.closed {
+                    s = format!("切断: {w}   [{}] 終了", self.keymap.keys_for(Action::Quit));
+                }
+                if self.game.furiten {
+                    s.push_str("   フリテン");
+                }
+                let waits = self.game.waits();
+                if !waits.is_empty() && self.game.phase == Phase::Playing {
+                    let w: Vec<String> = waits.iter().map(|k| crate::tile::short_of_kind(*k, false)).collect();
+                    s.push_str(&format!("   待ち: {}", w.join(" ")));
+                }
+                ui.label(egui::RichText::new(s).size(13.0).color(Color32::from_gray(180)));
+            });
+        });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(draw::FELT))
+            .show(root, |ui| {
+                let rect = ui.max_rect();
+                match self.game.phase {
+                    Phase::Lobby | Phase::Queued => self.draw_lobby(ui, rect),
+                    _ => {
+                        let lay = draw::Layout::new(rect);
+                        let view = draw::View {
+                            game: &self.game,
+                            cursor: self.cursor,
+                            riichi_mode: matches!(self.mode, Mode::RiichiSelect),
+                            legal: &self.legal_cache,
+                            timer_fraction: self.timer_fraction(),
+                        };
+                        draw::table(ui.painter(), &lay, &view);
+                        if let Mode::Menu { title, options } = &self.mode {
+                            let p = ui.painter();
+                            let h = 30.0 * (options.len() as f32 + 1.5);
+                            let r = Rect::from_center_size(pos2(lay.center.x, lay.rect.bottom() - lay.hand.y * 2.6), vec2(360.0, h));
+                            p.rect_filled(r, 8.0, Color32::from_rgba_unmultiplied(10, 25, 18, 235));
+                            p.text(pos2(r.left() + 16.0, r.top() + 20.0), Align2::LEFT_CENTER, title, FontId::proportional(18.0), draw::CURSOR);
+                            for (i, (label, _)) in options.iter().enumerate() {
+                                p.text(pos2(r.left() + 16.0, r.top() + 50.0 + 30.0 * i as f32), Align2::LEFT_CENTER, format!("[{}] {label}", i + 1), FontId::proportional(17.0), draw::TEXT);
+                            }
+                        }
+                        if matches!(self.game.phase, Phase::RoundEnd | Phase::GameOver) {
+                            draw::result_overlay(ui.painter(), &lay, &self.game);
+                        }
+                        if self.game.phase == Phase::Starting {
+                            ui.painter().text(lay.center, Align2::CENTER_CENTER, "対局開始…", FontId::proportional(28.0), draw::TEXT);
+                        }
+                    }
+                }
+                if self.show_help {
+                    self.draw_help(ui, rect);
+                }
+            });
+    }
+}
+
+fn open_link(opts: &Options, ctx: egui::Context) -> Link {
+    match &opts.replay {
+        Some(path) => net::replay(path.clone(), Duration::from_millis(opts.replay_delay_ms), ctx),
+        None => net::connect(opts.url.clone(), ctx),
+    }
+}
+
+/// Add a system CJK font as fallback so tile faces and Japanese names render.
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some((path, index)) = find_cjk_font() {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let mut data = egui::FontData::from_owned(bytes);
+            data.index = index;
+            fonts.font_data.insert("cjk".into(), std::sync::Arc::new(data));
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(fam).or_default().push("cjk".into());
+            }
+        } else {
+            eprintln!("could not read CJK font at {path}");
+        }
+    } else {
+        eprintln!("no CJK font found; tile labels will show as boxes. Install Noto Sans CJK.");
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn find_cjk_font() -> Option<(String, u32)> {
+    if let Ok(p) = std::env::var("MAHJONG_FONT") {
+        return Some((p, 0));
+    }
+    let candidates = ["Noto Sans CJK JP", "Noto Sans JP", "Source Han Sans JP", "IPAGothic", "VL Gothic", ":lang=ja"];
+    for pat in candidates {
+        if let Ok(out) = std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", pat]).output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                let mut lines = s.lines();
+                if let (Some(file), idx) = (lines.next(), lines.next()) {
+                    let file = file.trim();
+                    if !file.is_empty() && std::path::Path::new(file).exists() {
+                        let lower = file.to_lowercase();
+                        if lower.contains("cjk") || lower.contains("jp") || lower.contains("han") || lower.contains("ipa") || lower.contains("gothic") || pat == ":lang=ja" {
+                            // fontconfig encodes variable-font named instances in the high bits; the face index is the low 16
+                            let index = idx.and_then(|i| i.trim().parse::<u32>().ok()).unwrap_or(0) & 0xFFFF;
+                            return Some((file.to_string(), index));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}

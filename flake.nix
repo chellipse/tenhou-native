@@ -39,14 +39,30 @@
           #     extensions = [ "rust-src" ];
           #   }
           # );
-          libPath =
+          # Runtime libraries eframe/winit/glow dlopen on Linux.
+          runtimeLibs =
             with pkgs;
-            lib.makeLibraryPath [
+            lib.optionals stdenv.isLinux [
+              wayland
+              libxkbcommon
+              libGL
+              libxkbcommon
+              xorg.libX11
+              xorg.libXcursor
+              xorg.libXi
+              xorg.libXrandr
+              fontconfig
             ];
+          libPath = pkgs.lib.makeLibraryPath runtimeLibs;
         in
         {
           default = pkgs.mkShell {
-            nativeBuildInputs = [ rust ];
+            nativeBuildInputs = [
+              rust
+              pkgs.pkg-config
+              pkgs.python3
+            ];
+            buildInputs = runtimeLibs;
             LD_LIBRARY_PATH = libPath;
           };
         }

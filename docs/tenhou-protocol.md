@@ -1,0 +1,209 @@
+# Tenhou web-client protocol (tenhou.net/3/)
+
+Reverse-engineered on 2026-09-19 from `https://tenhou.net/3/latest.js` (Closure-minified,
+~228 KB) and confirmed live against the server with `tools/tenhou_probe.py`.
+The protocol is a thin JSON re-encoding of the classic Tenhou XML protocol, so the
+`mjlog` documentation that exists for the Flash client applies almost verbatim.
+
+## Transport
+
+| Item | Value |
+|---|---|
+| Endpoint | `wss://b-ww.mjv.jp` (no path). `wss://b-wc.mjv.jp` is used for spectating/替 servers, `wss://b-ww.ron2.jp` for the paid ron2 variant. |
+| Handshake | Plain RFC 6455 WebSocket. Works with `Origin: https://tenhou.net`; no cookies. |
+| Framing | One JSON object per text frame, always with a `"tag"` field. |
+| Also accepted | Raw XML strings. The client sends `<Z/>`, `<BYE/>`, `<PXR V="…"/>`, `<DATE />` as literal strings on the same socket. |
+| Keepalive | Send `<Z/>` every 10 s (client does every 2 s while waiting for a match). Server drops idle sockets after ~30 s. |
+| Idle timeout | Server closes after ~30 s of no expected reply (e.g. if you never send `NEXTREADY`). |
+| Reconnect | On close, the web client just reloads the page; `HELO` with `gpid` (last game id from `GO`) re-enters a running game. |
+
+All attribute values arrive as **strings** even when numeric (`"oya":"2"`, `"t":"4"`).
+The client coerces with `~~x`.
+
+## Tag normalisation
+
+Tags of the form `<letter><digits>` carry the number in the tag itself:
+
+```
+{"tag":"T54"}           -> tag "T", tile 54       (our draw)
+{"tag":"D54"}           -> tag "D", tile 54       (our discard, echoed back)
+{"tag":"e29","t":"1"}   -> tag "e", tile 29, offer bits 1
+```
+
+Letters (seat relative to us, 0 = self):
+
+| Seat | Draw | Draw hidden | Discard (tedashi) | Discard (tsumogiri) |
+|---|---|---|---|---|
+| 0 (self) | `T` | | `D` | `d` |
+| 1 (shimocha) | `U` | `u` | `E` | `e` |
+| 2 (toimen) | `V` | `v` | `F` | `f` |
+| 3 (kamicha) | `W` | `w` | `G` | `g` |
+
+Opponent draws arrive as a bare `{"tag":"U"}` (tile hidden). Lowercase discard letters
+mean the tile was just drawn (tsumogiri). Live tsumogiri discards from bots came as
+lowercase `e`/`f`/`g`.
+
+## Tile encoding
+
+Tile ids `0..135`, four copies each: `id >> 2` is the tile kind, `id & 3` the copy.
+Kinds 0-8 = 1m..9m, 9-17 = 1p..9p, 18-26 = 1s..9s, 27-30 = 東南西北, 31-33 = 白發中.
+Red fives are copy 0 of the fives (ids 16, 52, 88) when aka dora is enabled.
+`136` is used by the client as "unknown/face-down".
+
+Unicode mapping for the CLI (Mahjong Tiles block U+1F000-1F02B):
+
+| Kind | Tiles | Code points |
+|---|---|---|
+| 0-8 | 🀇🀈🀉🀊🀋🀌🀍🀎🀏 1m-9m | U+1F007-1F00F |
+| 9-17 | 🀙🀚🀛🀜🀝🀞🀟🀠🀡 1p-9p | U+1F019-1F021 |
+| 18-26 | 🀐🀑🀒🀓🀔🀕🀖🀗🀘 1s-9s | U+1F010-1F018 |
+| 27-30 | 🀀🀁🀂🀃 東南西北 | U+1F000-1F003 |
+| 31, 32, 33 | 🀆 白, 🀅 發, 🀄 中 | U+1F006, U+1F005, U+1F004 |
+| face-down | 🀫 | U+1F02B |
+
+Note the block orders dragons 中發白 (opposite to Tenhou's 白發中) and puts souzu before pinzu.
+
+## Session flow (confirmed live)
+
+```
+>> {"tag":"HELO","name":"NoName","sx":"M"}             sx: "M"|"F" voice; name = "NoName" or an "ID12345678-abcdefgh" token
+<< {"tag":"HELO","uname":"%4E%6F%4E%61%6D%65","ratingscale":"PF3=…","opt":"3"}
+<< {"tag":"LN","n":"1072,1035,208,101","j":"…","g":"…"}    lobby populations, repeats periodically
+>> {"tag":"JOIN","t":"0,64"}                             t = "<lobby>,<gametype>"
+<< {"tag":"REJOIN","t":"0,64,r"}                         (only when queueing) -> resend JOIN with the given t
+<< {"tag":"GO","type":"64","lobby":"0"}                  may also carry gpid, csrule
+>> {"tag":"GOK"}
+<< {"tag":"UN","n0":"…","n1":"…","n2":"…","n3":"…","dan":"0,0,0,0","rate":"1500.00,…","sx":"M,C,C,C"}
+<< {"tag":"TAIKYOKU","oya":"0"}                          may carry "log" (game log id)
+>> {"tag":"NEXTREADY"}                                   REQUIRED, or the server never deals
+<< {"tag":"INIT","seed":"0,0,0,3,2,121","ten":"250,250,250,250","oya":"0","hai":"3,11,134,…"}
+   ... round loop ...
+<< {"tag":"RYUUKYOKU","ba":"0,0","sc":"250,0,250,0,250,0,250,0"}       or AGARI
+>> {"tag":"NEXTREADY"}
+<< {"tag":"INIT",…}  …
+<< {"tag":"RYUUKYOKU",…,"owari":"250,35.0,250,5.0,250,-15.0,250,-25.0"}  game over
+>> <BYE/>
+```
+
+Names in `UN` and `uname` are percent-encoded UTF-8. `dan` and `rate` are per seat.
+`UN` with only some `nN` fields present means "player N reconnected"; `BYE` with `who`
+means a player disconnected.
+
+### INIT
+
+| Field | Meaning |
+|---|---|
+| `seed` | `round,honba,riichi_sticks,dice0,dice1,dora_indicator` |
+| `ten` | scores ×100 (`250` = 25000) |
+| `oya` | dealer seat (absolute, 0..3) |
+| `hai` | our 13 starting tiles |
+| `hai0..3`, `m0..3`, `kawa0..3`, `chip` | present in `REINIT` (rejoin) only: hands, melds, discards |
+
+Seat numbering: `oya` is absolute; messages from the server are relative to us as seat 0.
+`who`/`fromWho` in `N`, `REACH`, `AGARI` are also relative.
+
+### Turn loop
+
+Our draw: `{"tag":"T<tile>"}` optionally with `"t":"<bits>"` when we may act.
+Reply with one of:
+
+```
+{"tag":"D","p":<tile>}                 discard (any tile in hand, incl. the drawn one)
+{"tag":"REACH"}  then {"tag":"D","p":…} declare riichi, then the discard
+{"tag":"N","type":7}                   tsumo
+{"tag":"N","type":4,"hai":<tile>}      ankan (any id of the four; client sends 4*kind)
+{"tag":"N","type":5,"hai":<tile>}      kakan (the tile from hand)
+{"tag":"N","type":9}                   kyuushu kyuuhai
+{"tag":"N","type":10,"hai":<tile>}     nuki (3-player north)
+```
+
+Opponent discard: `{"tag":"e<tile>","t":"<bits>"}`; `t` present only when we may call.
+Reply within the time limit with:
+
+```
+{"tag":"N"}                                  pass
+{"tag":"N","type":1,"hai0":a,"hai1":b}       pon  (a,b = our two tiles used)
+{"tag":"N","type":3,"hai0":a,"hai1":b}       chi
+{"tag":"N","type":2}                         daiminkan
+{"tag":"N","type":6}                         ron
+```
+
+Offer bits (`t`):
+
+| Bit | Meaning |
+|---|---|
+| 1 | pon |
+| 2 | kan (dai/ankan/kakan) |
+| 4 | chi |
+| 8 | ron |
+| 16 | tsumo |
+| 32 | riichi |
+| 64 | kyuushu kyuuhai |
+| 128 | nuki (3p) |
+
+Time limits from `GO`: 5 s + 10 s bank normally, 3 s + 5 s in 速 (fast) tables; custom
+lobbies override via `csrule`.
+
+### Server-side events
+
+| Tag | Fields | Meaning |
+|---|---|---|
+| `N` | `who`, `m` (mjlog meld bitfield), `t` | someone called; `m` is the classic Tenhou meld encoding |
+| `REACH` | `who`, `step` (1 = declared, 2 = stick paid), `ten` | riichi |
+| `DORA` | `hai` | new dora indicator after kan |
+| `AGARI` | `who`, `fromWho`, `hai`, `m`, `machi`, `ten` (`fu,points,limit`), `yaku`, `yakuman`, `doraHai`, `doraHaiUra`, `ba`, `sc`, `paoWho`, `owari` | win |
+| `RYUUKYOKU` | `type` (`yao9`, `kaze4`, `reach4`, `ron3`, `kan4`, `nm`), `hai0..3`, `ba`, `sc`, `owari` | draw |
+| `FURITEN` | `show` | client hint to display furiten |
+| `SAIKAI` | like `TAIKYOKU` | game resumed after reconnect |
+| `CHAT` | `uname`, `text`, `lobby`, `color`, `hidden` | lobby chat; also carries `/lobby` moves |
+| `CS` / `DATE` / `RANKING` | | tournament lobby plumbing |
+| `ERR` | `code` | e.g. 1020 premium-only, 1029 bad session |
+| `REHELO` | | server asks us to reconnect and re-HELO |
+| `PROF`, `VOICE`, `WGC`, `INITBYLOG`, `TRAININGINIT` | | ignorable / spectator / training |
+
+`sc` is `score0,delta0,score1,delta1,…` in hundreds. `owari` is `score0,uma0,…` (final).
+
+## Game type (`t` after the lobby comma)
+
+Bitmask, identical to the classic `GO type=`:
+
+| Bit | Value | Meaning |
+|---|---|---|
+| 0 | 1 | ranked / versus humans (0 = test play vs COM) |
+| 1 | 2 | no red dora |
+| 2 | 4 | no open tanyao |
+| 3 | 8 | hanchan (0 = tonpuu) |
+| 4 | 16 | 3-player |
+| 5 | 32 | 特上 tier |
+| 6 | 64 | 速 fast timers |
+| 7 | 128 | 上級 tier (32+128 = 鳳凰) |
+| 8 | 256 | (used with event tables) |
+| 9,10 | 512,1024 | chip / 祝儀 variants |
+| 11 | 2048 | 東天紅 3p variant |
+| 12 | 4096 | event table |
+
+Examples: `"0,1"` 4p tonpuu 一般 with aka+kuitan, `"0,9"` 4p hanchan 一般, `"0,64"`
+4p tonpuu **test play vs COM** (used by the probe), `"0,16"` 3p test play.
+A queued join is cancelled with `{"tag":"JOIN"}` (no `t`).
+
+## Identity
+
+`HELO.name` is either `NoName` (anonymous, 一般 only, no stats) or an ID string that the
+web client keeps in `localStorage`. New IDs are created over HTTPS:
+
+```
+GET https://b.mjv.jp/regid?q=1&uname=<name>     -> validates the name
+GET https://b.mjv.jp/regid?uname=<name>         -> {"res":1012,"id":"ID12345678-abcdefgh"}
+```
+
+There is **no cryptographic AUTH challenge** in the web protocol (the old Flash protocol
+had one). An existing Tenhou ID pasted from the browser's localStorage works as-is.
+Paid (ron2 / premium) accounts use `tsssessionid` instead of `name`.
+
+## What this means for a CLI
+
+Everything needed to play is: a TLS WebSocket client, a JSON codec for ~20 tags, a 10 s
+`<Z/>` ticker, and prompt replies to `T*`/`E*`-style messages within the time limit.
+Hand evaluation (what can be called, shanten, waits) is optional because the server tells
+us exactly which actions are legal via `t`; only *which* tiles form the pon/chi must be
+chosen locally, and the server rejects illegal choices.
