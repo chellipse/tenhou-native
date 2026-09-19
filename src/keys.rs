@@ -25,6 +25,12 @@ pub enum Action {
     Cancel,
     /// Numeric choice 1..=9 (menus, lobby presets).
     Choice(u8),
+    /// Narrow the hand selection to its left / right half.
+    SplitLeft,
+    SplitRight,
+    /// Undo the last narrowing of the selection.
+    UndoSplit,
+    ToggleTileStyle,
     ToggleLog,
     Help,
     Quit,
@@ -75,10 +81,15 @@ impl Default for Keymap {
             (Chord::plain(Key::O), Ron),
             (Chord::plain(Key::P), Pon),
             (Chord::plain(Key::C), Chi),
-            (Chord::plain(Key::K), Kan),
+            (Chord::shift(Key::K), Kan),
+            (Chord::plain(Key::J), SplitLeft),
+            (Chord::plain(Key::K), SplitRight),
+            (Chord::plain(Key::U), UndoSplit),
+            (Chord::plain(Key::V), ToggleTileStyle),
+            (Chord::plain(Key::F2), ToggleTileStyle),
             (Chord::plain(Key::N), Pass),
             (Chord::plain(Key::Num9), Kyuushu),
-            (Chord::plain(Key::U), Nuki),
+            (Chord::shift(Key::U), Nuki),
             (Chord::plain(Key::Escape), Cancel),
             (Chord::plain(Key::Num1), Choice(1)),
             (Chord::plain(Key::Num2), Choice(2)),
@@ -93,6 +104,7 @@ impl Default for Keymap {
             (Chord::plain(Key::F1), Help),
             (Chord::shift(Key::Slash), Help), // ?
             (Chord::plain(Key::Questionmark), Help),
+            (Chord::shift(Key::Questionmark), Help),
             (Chord::plain(Key::Q), Quit),
             (Chord::ctrl(Key::Q), Quit),
             (Chord::ctrl(Key::C), Quit),
@@ -104,14 +116,7 @@ impl Default for Keymap {
 impl Keymap {
     pub fn action(&self, key: Key, modifiers: Modifiers) -> Option<Action> {
         let chord = Chord { key, ctrl: modifiers.ctrl || modifiers.command, shift: modifiers.shift };
-        self.map.get(&chord).copied().or_else(|| {
-            // fall back to the unshifted binding for keys where shift is irrelevant
-            if chord.shift && !chord.ctrl {
-                self.map.get(&Chord::plain(key)).copied()
-            } else {
-                None
-            }
-        })
+        self.map.get(&chord).copied()
     }
 
     /// Collect the actions triggered by this frame's input events, in order.
@@ -144,6 +149,7 @@ impl Keymap {
                     Key::Backtick => "`".to_string(),
                     Key::Slash if c.shift => "?".to_string(),
                     Key::Num4 if c.shift => "$".to_string(),
+                    k if c.shift && k.symbol_or_name().len() == 1 => k.symbol_or_name().to_uppercase(),
                     k => k.symbol_or_name().to_lowercase(),
                 };
                 if c.ctrl { format!("C-{k}") } else { k }

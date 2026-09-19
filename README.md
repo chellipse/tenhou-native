@@ -16,20 +16,30 @@ Needs a CJK font. Noto Sans CJK is found through `fc-match`; override with `MAHJ
 
 ## Keys
 
+Two ways to pick a discard. Move a cursor with `h`/`l`, or narrow the whole hand by halves:
+`j` keeps the left half of the current selection, `k` the right half, until one tile is left.
+`Enter` discards a single selected tile. Pressing `Enter` twice while the selection still
+holds several tiles discards the tile you just drew.
+
 | Key | Action |
 |---|---|
 | `h` `l` `←` `→` | move the hand cursor |
+| `j` `k` | narrow the selection to its left / right half (the split point is marked) |
+| `u` | undo the last narrowing |
 | `0` `Home` / `$` `End` | first / last tile |
 | `Tab` | select the drawn tile |
-| `Enter` `Space` `d` | discard the selected tile |
+| `Enter` `Space` | discard the selected tile (twice on a wide selection: tsumogiri) |
+| `d` | discard the selected tile |
 | `x` | tsumogiri (discard the drawn tile) |
+| `Esc` | reset the selection to the whole hand |
 | `r` | riichi: highlights tiles that keep tenpai, then discard one; `r`/`Esc` cancels |
 | `t` | tsumo |
 | `o` | ron |
-| `p` `c` `k` | pon / chi / kan (a numbered menu appears when there is a choice) |
+| `p` `c` `K` | pon / chi / kan (a numbered menu appears when there is a choice) |
+| `v` `F2` | switch tile artwork between traditional faces and numerals (`--tiles` sets the default) |
 | `n` `Esc` | pass on a call |
 | `9` | kyuushu kyuuhai |
-| `u` | nuki (3-player north) |
+| `U` | nuki (3-player north) |
 | `1`-`9` | pick a menu entry, or a table in the lobby |
 | `Enter` | continue after a round result |
 | `` ` `` `F12` | toggle the protocol log |

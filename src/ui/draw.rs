@@ -1,9 +1,10 @@
 //! Painting of tiles and the table.
 
+use super::face::{self, TileStyle};
 use crate::game::{GameState, PendingKind, Phase, RoundResult};
 use crate::meld::{Meld, MeldKind};
 use crate::names;
-use crate::tile::{Suit, Tile, honor_glyph, wind_glyph};
+use crate::tile::{Tile, wind_glyph};
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 pub const FELT: Color32 = Color32::from_rgb(0x1e, 0x5a, 0x3a);
@@ -31,7 +32,7 @@ pub struct TileOpts {
 }
 
 /// Draw a tile face (or a face-down tile if `tile` is None) filling `rect`.
-pub fn tile(p: &Painter, rect: Rect, tile: Option<Tile>, opts: TileOpts) {
+pub fn tile(p: &Painter, rect: Rect, tile: Option<Tile>, style: TileStyle, opts: TileOpts) {
     let r = CornerRadius::same((rect.width() * 0.12).clamp(2.0, 8.0) as u8);
     let Some(t) = tile else {
         p.rect(rect, r, BACK, Stroke::new(1.0, BORDER), StrokeKind::Inside);
@@ -44,50 +45,7 @@ pub fn tile(p: &Painter, rect: Rect, tile: Option<Tile>, opts: TileOpts) {
     if let Some(c) = opts.outline {
         p.rect_stroke(rect.expand(1.5), r, Stroke::new(2.5, c), StrokeKind::Outside);
     }
-    let h = rect.height();
-    let dimmer = |c: Color32| if opts.dim { c.gamma_multiply(0.55) } else { c };
-    match t.suit() {
-        Suit::Man | Suit::Pin | Suit::Sou => {
-            let (col, label) = match t.suit() {
-                Suit::Man => (MAN, "萬"),
-                Suit::Pin => (PIN, "筒"),
-                _ => (SOU, "索"),
-            };
-            let num_col = if t.is_red() { RED } else { col };
-            p.text(
-                pos2(rect.center().x, rect.top() + h * 0.36),
-                Align2::CENTER_CENTER,
-                t.number().to_string(),
-                FontId::proportional(h * 0.50),
-                dimmer(num_col),
-            );
-            p.text(
-                pos2(rect.center().x, rect.top() + h * 0.76),
-                Align2::CENTER_CENTER,
-                label,
-                FontId::proportional(h * 0.30),
-                dimmer(col),
-            );
-            if t.is_red() {
-                p.circle_filled(pos2(rect.right() - h * 0.11, rect.top() + h * 0.11), h * 0.05, dimmer(RED));
-            }
-        }
-        Suit::Wind | Suit::Dragon => {
-            let col = match t.kind() {
-                31 => WHITE_DRAGON,
-                32 => SOU,
-                33 => RED,
-                _ => INK,
-            };
-            p.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                honor_glyph(t.kind()),
-                FontId::proportional(h * 0.58),
-                dimmer(col),
-            );
-        }
-    }
+    face::paint(p, rect, t, style, opts.dim);
 }
 
 /// Geometry of the table for a given available rect.
@@ -99,10 +57,11 @@ pub struct Layout {
     pub small: Vec2,
     pub center_box: Rect,
     pub gap: f32,
+    pub style: TileStyle,
 }
 
 impl Layout {
-    pub fn new(rect: Rect) -> Layout {
+    pub fn new(rect: Rect, style: TileStyle) -> Layout {
         let unit = (rect.height() / 11.5).min(rect.width() / 18.0).clamp(28.0, 120.0);
         let hand = vec2(unit * 0.72, unit);
         let disc = vec2(unit * 0.72 * 0.62, unit * 0.62);
@@ -110,7 +69,7 @@ impl Layout {
         let gap = unit * 0.25;
         let center = pos2(rect.center().x, rect.center().y - unit * 0.55);
         let cb = Rect::from_center_size(center, vec2(disc.x * 6.0 + gap * 2.0, disc.y * 6.0 + gap * 2.0));
-        Layout { rect, center, hand, disc, small, center_box: cb, gap }
+        Layout { rect, center, hand, disc, small, center_box: cb, gap, style }
     }
 
     /// Face-down opponent tile size.
@@ -170,7 +129,12 @@ impl Layout {
 
 pub struct View<'a> {
     pub game: &'a GameState,
-    pub cursor: usize,
+    /// Selected range of hand indices `[lo, hi)`; a single index is the cursor.
+    pub sel: (usize, usize),
+    /// The drawn tile is selected instead of the range.
+    pub sel_drawn: bool,
+    /// Key names shown over the left and right halves of a wide selection.
+    pub split_labels: (&'a str, &'a str),
     pub riichi_mode: bool,
     pub legal: &'a [Tile],
     pub timer_fraction: Option<f32>,
@@ -198,7 +162,7 @@ pub fn table(p: &Painter, lay: &Layout, v: &View) {
             } else {
                 None
             };
-            tile(p, r, Some(d.tile), TileOpts { outline, dim: d.called });
+            tile(p, r, Some(d.tile), lay.style, TileOpts { outline, dim: d.called });
             if d.tsumogiri {
                 p.circle_filled(pos2(r.left() + 4.0, r.bottom() - 4.0), 2.0, TEXT_DIM);
             }
@@ -239,7 +203,7 @@ fn center_box(p: &Painter, lay: &Layout, g: &GameState) {
     let y = at(0.70) - lay.small.y / 2.0;
     for i in 0..n {
         let r = Rect::from_min_size(pos2(x0 + dw * i as f32, y), lay.small);
-        tile(p, r, g.dora_indicators.get(i).copied(), TileOpts::default());
+        tile(p, r, g.dora_indicators.get(i).copied(), lay.style, TileOpts::default());
     }
     // scores at the four edges
     for seat in 0..4u8 {
@@ -290,29 +254,60 @@ fn seats(p: &Painter, lay: &Layout, g: &GameState) {
 fn our_hand(p: &Painter, lay: &Layout, v: &View) {
     let g = v.game;
     let n = g.hand.len();
+    let (lo, hi) = v.sel;
+    let active = g.is_our_turn();
+    let group = active && !v.sel_drawn && hi - lo > 1;
+    // a multi-tile selection gets a translucent band behind the group, split at the j/k midpoint
+    if group && lo < n {
+        let a = lay.hand_tile_rect(lo, n);
+        let b = lay.hand_tile_rect((hi - 1).min(n - 1), n);
+        let band = Rect::from_min_max(pos2(a.left() - 3.0, a.top() - lay.gap * 0.8), pos2(b.right() + 3.0, a.bottom() + 3.0));
+        p.rect(band, CornerRadius::same(6), Color32::from_rgba_unmultiplied(0xff, 0xd7, 0x3a, 60), Stroke::new(1.5, CURSOR), StrokeKind::Outside);
+        let mid = super::split_point(lo, hi);
+        let m = lay.hand_tile_rect(mid, n);
+        let x = m.left() - (lay.hand.x - m.width()) / 2.0; // centre of the gap before tile `mid`
+        let x = if mid >= n { b.right() + 1.5 } else { x - 0.0 };
+        // dashed divider from above the band to below it
+        let top = band.top() - lay.gap * 0.9;
+        let bottom = band.bottom() + lay.gap * 0.3;
+        let mut y = top;
+        while y < bottom {
+            p.line_segment([pos2(x, y), pos2(x, (y + 5.0).min(bottom))], Stroke::new(2.0, CURSOR));
+            y += 9.0;
+        }
+        // key labels over each half
+        let fs = (lay.hand.y * 0.26).max(12.0);
+        let left_c = (a.left() + m.left()) / 2.0;
+        let right_c = (m.left() + b.right()) / 2.0;
+        let ly = band.top() - fs * 0.75;
+        p.text(pos2(left_c, ly), Align2::CENTER_CENTER, v.split_labels.0, FontId::monospace(fs), CURSOR);
+        p.text(pos2(right_c, ly), Align2::CENTER_CENTER, v.split_labels.1, FontId::monospace(fs), CURSOR);
+        p.text(pos2(x, top - fs * 0.5), Align2::CENTER_CENTER, "▼", FontId::proportional(fs * 0.8), CURSOR);
+    }
     for (i, t) in g.hand.iter().enumerate() {
         let mut r = lay.hand_tile_rect(i, n);
-        let selected = v.cursor == i && g.is_our_turn();
+        let in_sel = active && !v.sel_drawn && i >= lo && i < hi;
+        let single = in_sel && !group;
         let legal = v.riichi_mode && v.legal.iter().any(|l| l.kind() == t.kind());
-        if selected {
-            r = r.translate(vec2(0.0, -lay.gap * 0.8));
+        if in_sel {
+            r = r.translate(vec2(0.0, -lay.gap * if single { 0.8 } else { 0.4 }));
         }
-        let outline = if selected { Some(CURSOR) } else if legal { Some(LEGAL) } else { None };
-        tile(p, r, Some(*t), TileOpts { outline, dim: v.riichi_mode && !legal });
+        let outline = if single { Some(CURSOR) } else if legal { Some(LEGAL) } else { None };
+        tile(p, r, Some(*t), lay.style, TileOpts { outline, dim: v.riichi_mode && !legal });
     }
     if let Some(d) = g.drawn {
         let mut r = lay.hand_tile_rect(n, n);
-        let selected = v.cursor >= n && g.is_our_turn();
+        let selected = v.sel_drawn && active;
         let legal = v.riichi_mode && v.legal.iter().any(|l| l.kind() == d.kind());
         if selected {
             r = r.translate(vec2(0.0, -lay.gap * 0.8));
         }
         let outline = if selected { Some(CURSOR) } else if legal { Some(LEGAL) } else { None };
-        tile(p, r, Some(d), TileOpts { outline, dim: v.riichi_mode && !legal });
+        tile(p, r, Some(d), lay.style, TileOpts { outline, dim: v.riichi_mode && !legal });
     }
 }
 
-fn meld_tiles(p: &Painter, origin: Pos2, size: Vec2, m: &Meld, rightwards: bool) -> f32 {
+fn meld_tiles(p: &Painter, origin: Pos2, size: Vec2, m: &Meld, style: TileStyle) -> f32 {
     // draws the meld starting at origin (top-left), returns the width used
     let mut x = origin.x;
     let tiles: Vec<(Option<Tile>, bool)> = match m.kind {
@@ -327,10 +322,9 @@ fn meld_tiles(p: &Painter, origin: Pos2, size: Vec2, m: &Meld, rightwards: bool)
         } else {
             Rect::from_min_size(pos2(x, origin.y), size)
         };
-        tile(p, r, t, TileOpts { outline: called.then_some(CLAIM), dim: false });
+        tile(p, r, t, style, TileOpts { outline: called.then_some(CLAIM), dim: false });
         x += r.width() + 1.0;
     }
-    let _ = rightwards;
     x - origin.x
 }
 
@@ -341,7 +335,7 @@ fn melds_all(p: &Painter, lay: &Layout, g: &GameState) {
     let mut x = hand_r.right() + lay.gap * 1.5;
     let y = hand_r.bottom() - size.y;
     for m in g.players[0].melds.iter().rev() {
-        let w = meld_tiles(p, pos2(x, y), size, m, true);
+        let w = meld_tiles(p, pos2(x, y), size, m, lay.style);
         x += w + lay.gap * 0.6;
     }
     // opponents: toimen's to the left of their hand row, side players' below/above their columns
@@ -360,11 +354,11 @@ fn melds_all(p: &Painter, lay: &Layout, g: &GameState) {
             for m in &pl.melds {
                 let w = size.x * m.tiles.len() as f32 + size.y * 0.3;
                 x -= w + lay.gap * 0.6;
-                meld_tiles(p, pos2(x, y), size, m, true);
+                meld_tiles(p, pos2(x, y), size, m, lay.style);
             }
         } else {
             for m in &pl.melds {
-                let w = meld_tiles(p, pos2(x, y), size, m, true);
+                let w = meld_tiles(p, pos2(x, y), size, m, lay.style);
                 x += w + lay.gap * 0.6;
             }
         }
@@ -385,7 +379,7 @@ fn opponent_hands(p: &Painter, lay: &Layout, g: &GameState) {
                 for i in 0..n {
                     // toimen's tiles run right-to-left from their point of view; the 14th sits apart on our left
                     let x = if i == 13 { x0 - s.x * 1.4 } else { x0 + s.x * (12 - i) as f32 };
-                    tile(p, Rect::from_min_size(pos2(x, y), s), None, TileOpts::default());
+                    tile(p, Rect::from_min_size(pos2(x, y), s), None, lay.style, TileOpts::default());
                 }
             }
             1 => {
@@ -393,7 +387,7 @@ fn opponent_hands(p: &Painter, lay: &Layout, g: &GameState) {
                 let y0 = lay.side_hand_y0();
                 for i in 0..n {
                     let y = if i == 13 { y0 - s.x * 1.4 } else { y0 + s.x * (12 - i) as f32 };
-                    tile(p, Rect::from_min_size(pos2(x, y), vec2(s.y, s.x)), None, TileOpts::default());
+                    tile(p, Rect::from_min_size(pos2(x, y), vec2(s.y, s.x)), None, lay.style, TileOpts::default());
                 }
             }
             _ => {
@@ -401,7 +395,7 @@ fn opponent_hands(p: &Painter, lay: &Layout, g: &GameState) {
                 let y0 = lay.side_hand_y0();
                 for i in 0..n {
                     let y = if i == 13 { y0 + s.x * 13.4 } else { y0 + s.x * i as f32 };
-                    tile(p, Rect::from_min_size(pos2(x, y), vec2(s.y, s.x)), None, TileOpts::default());
+                    tile(p, Rect::from_min_size(pos2(x, y), vec2(s.y, s.x)), None, lay.style, TileOpts::default());
                 }
             }
         }
@@ -448,16 +442,16 @@ pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
             let size = lay.small;
             let mut x = r.left() + fs;
             for t in &a.hand {
-                tile(p, Rect::from_min_size(pos2(x, y - size.y / 2.0), size), Some(*t), TileOpts::default());
+                tile(p, Rect::from_min_size(pos2(x, y - size.y / 2.0), size), Some(*t), lay.style, TileOpts::default());
                 x += size.x + 1.0;
             }
             for m in a.melds.iter().map(|m| crate::meld::decode(*m)) {
                 x += lay.gap;
-                x += meld_tiles(p, pos2(x, y - size.y / 2.0), size, &m, true);
+                x += meld_tiles(p, pos2(x, y - size.y / 2.0), size, &m, lay.style);
             }
             if let Some(m) = a.machi {
                 x += lay.gap;
-                tile(p, Rect::from_min_size(pos2(x, y - size.y / 2.0), size), Some(m), TileOpts { outline: Some(CLAIM), ..Default::default() });
+                tile(p, Rect::from_min_size(pos2(x, y - size.y / 2.0), size), Some(m), lay.style, TileOpts { outline: Some(CLAIM), ..Default::default() });
             }
             y += size.y * 0.8 + fs;
             let mut yaku_line = String::new();
@@ -499,7 +493,7 @@ pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
                 if let Some(hand) = &rk.hands[seat as usize] {
                     let mut x = r.left() + fs * 2.0;
                     for t in hand {
-                        tile(p, Rect::from_min_size(pos2(x, y - size.y / 2.0), size), Some(*t), TileOpts::default());
+                        tile(p, Rect::from_min_size(pos2(x, y - size.y / 2.0), size), Some(*t), lay.style, TileOpts::default());
                         x += size.x + 1.0;
                     }
                     y += size.y + fs * 0.3;

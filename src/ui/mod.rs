@@ -1,8 +1,10 @@
 //! The eframe application: input handling, state, and screen composition.
 
 pub mod draw;
+pub mod face;
 
 use crate::game::{GameState, PendingKind, Phase};
+use face::TileStyle;
 use crate::keys::{Action, Keymap};
 use crate::net::{self, Link, NetEvent};
 use crate::protocol::{ClientMsg, ServerMsg, gametype, offer};
@@ -20,6 +22,8 @@ pub struct Options {
     pub auto_join: Option<u8>,
     pub autoplay: bool,
     pub verbose: bool,
+    pub tile_style: TileStyle,
+    pub tilesheet: bool,
 }
 
 pub struct Preset {
@@ -51,7 +55,15 @@ pub struct App {
     keymap: Keymap,
     link: Link,
     game: GameState,
-    cursor: usize,
+    /// Selected hand indices `[lo, hi)`. Narrowed with j/k, or a single index moved with h/l.
+    sel: (usize, usize),
+    /// Selection is on the drawn tile rather than the hand range.
+    sel_drawn: bool,
+    /// Enter was pressed once on a multi-tile selection; a second Enter discards the drawn tile.
+    confirm_armed: bool,
+    /// Previous selections, pushed on every narrowing so `u` can step back.
+    sel_history: Vec<((usize, usize), bool)>,
+    tile_style: TileStyle,
     mode: Mode,
     log: Vec<String>,
     show_log: bool,
@@ -69,11 +81,15 @@ impl App {
         install_fonts(&cc.egui_ctx);
         let link = open_link(&opts, cc.egui_ctx.clone());
         App {
+            tile_style: opts.tile_style,
             opts,
             keymap: Keymap::default(),
             link,
             game: GameState::default(),
-            cursor: 0,
+            sel: (0, 0),
+            sel_drawn: false,
+            confirm_armed: false,
+            sel_history: Vec::new(),
             mode: Mode::Normal,
             log: Vec::new(),
             show_log: false,
@@ -106,6 +122,16 @@ impl App {
         self.send(msg);
         self.game.pending = None;
         self.mode = Mode::Normal;
+        self.confirm_armed = false;
+    }
+
+    /// Reset the selection for a new decision: the whole hand, ready to be narrowed with j/k.
+    fn reset_selection(&mut self) {
+        let n = self.game.hand.len();
+        self.sel = (0, n);
+        self.sel_drawn = false;
+        self.confirm_armed = false;
+        self.sel_history.clear();
     }
 
     fn reconnect(&mut self, ctx: &egui::Context) {
@@ -162,18 +188,18 @@ impl App {
             }
             ServerMsg::Taikyoku { .. } => self.send(ClientMsg::NextReady),
             ServerMsg::Init(_) => {
-                self.cursor = self.game.hand.len();
+                self.reset_selection();
                 self.mode = Mode::Normal;
                 self.result_shown_at = None;
                 self.status.clear();
             }
             ServerMsg::Draw { who: 0, .. } => {
-                self.cursor = self.game.hand.len();
+                self.reset_selection();
                 self.mode = Mode::Normal;
                 self.legal_cache = self.game.riichi_discards();
             }
             ServerMsg::Naki { who: 0, .. } => {
-                self.cursor = self.game.hand.len().saturating_sub(1);
+                self.reset_selection();
                 self.mode = Mode::Normal;
             }
             ServerMsg::Discard { offers, .. } | ServerMsg::Naki { offers, .. } if *offers != 0 => {
@@ -199,6 +225,10 @@ impl App {
             }
             match a {
                 Action::ToggleLog => self.show_log = !self.show_log,
+                Action::ToggleTileStyle => {
+                    self.tile_style = self.tile_style.toggle();
+                    self.status = format!("牌の表示: {}", self.tile_style.label());
+                }
                 Action::Help => self.show_help = true,
                 Action::Quit if self.game.phase == Phase::Lobby || self.game.phase == Phase::GameOver || self.closed.is_some() => {
                     self.send(ClientMsg::Bye);
@@ -273,8 +303,44 @@ impl App {
         }
     }
 
+    /// The single tile the selection points at, if it is narrowed to one.
     fn selected_tile(&self) -> Option<Tile> {
-        if self.cursor < self.game.hand.len() { Some(self.game.hand[self.cursor]) } else { self.game.drawn }
+        if self.sel_drawn {
+            return self.game.drawn;
+        }
+        let (lo, hi) = self.sel;
+        if hi - lo == 1 { self.game.hand.get(lo).copied() } else { None }
+    }
+
+    /// Cursor position used as the anchor for h/l movement.
+    fn anchor(&self) -> usize {
+        if self.sel_drawn { self.game.hand.len() } else { self.sel.0 }
+    }
+
+    fn set_cursor(&mut self, i: usize) {
+        let n = self.game.hand.len();
+        if i >= n && self.game.drawn.is_some() {
+            self.sel_drawn = true;
+            self.sel = (n, n);
+        } else {
+            self.sel_drawn = false;
+            let i = i.min(n.saturating_sub(1));
+            self.sel = (i, i + 1);
+        }
+        self.confirm_armed = false;
+    }
+
+    /// Try to discard `t`, honouring riichi mode.
+    fn discard(&mut self, t: Tile) {
+        if matches!(self.mode, Mode::RiichiSelect) {
+            if !self.legal_cache.iter().any(|l| l.kind() == t.kind()) {
+                self.status = "その牌ではテンパイしません".into();
+                return;
+            }
+            self.send(ClientMsg::Reach);
+            self.game.riichi_pending = true;
+        }
+        self.act(ClientMsg::Discard(t));
     }
 
     fn turn_key(&mut self, a: Action, drawn: Option<Tile>, offers: u8) {
@@ -282,34 +348,58 @@ impl App {
         let max = if drawn.is_some() { n } else { n.saturating_sub(1) };
         let riichi_mode = matches!(self.mode, Mode::RiichiSelect);
         match a {
-            Action::Left => self.cursor = self.cursor.saturating_sub(1).min(max),
-            Action::Right => self.cursor = (self.cursor + 1).min(max),
-            Action::First => self.cursor = 0,
-            Action::Last => self.cursor = max,
-            Action::SelectDrawn => self.cursor = max,
-            Action::Confirm | Action::Discard => {
-                let Some(t) = self.selected_tile() else { return };
-                if riichi_mode {
-                    if !self.legal_cache.iter().any(|l| l.kind() == t.kind()) {
-                        self.status = "その牌ではテンパイしません".into();
-                        return;
-                    }
-                    self.send(ClientMsg::Reach);
-                    self.game.riichi_pending = true;
+            Action::Left => {
+                let i = if self.sel_drawn || self.sel.1 - self.sel.0 > 1 { self.anchor() } else { self.anchor().saturating_sub(1) };
+                self.set_cursor(i.min(max));
+            }
+            Action::Right => {
+                let i = if self.sel.1 - self.sel.0 > 1 && !self.sel_drawn { self.sel.1 - 1 } else { (self.anchor() + 1).min(max) };
+                self.set_cursor(i);
+            }
+            Action::First => self.set_cursor(0),
+            Action::Last => self.set_cursor(max),
+            Action::SelectDrawn => {
+                if drawn.is_some() {
+                    self.set_cursor(n);
                 }
-                self.act(ClientMsg::Discard(t));
+            }
+            Action::SplitLeft | Action::SplitRight => {
+                // narrow the hand range to one half; from the drawn tile, start with the whole hand
+                let (lo, hi) = if self.sel_drawn { (0, n) } else { self.sel };
+                if hi - lo > 1 {
+                    self.sel_history.push((self.sel, self.sel_drawn));
+                    let mid = split_point(lo, hi);
+                    self.sel = if a == Action::SplitLeft { (lo, mid) } else { (mid, hi) };
+                    self.sel_drawn = false;
+                }
+                self.confirm_armed = false;
+            }
+            Action::UndoSplit => {
+                if let Some((sel, drawn)) = self.sel_history.pop() {
+                    self.sel = sel;
+                    self.sel_drawn = drawn;
+                }
+                self.confirm_armed = false;
+            }
+            Action::Confirm => {
+                if let Some(t) = self.selected_tile() {
+                    self.discard(t);
+                } else if self.confirm_armed {
+                    if let Some(d) = drawn {
+                        self.discard(d);
+                    }
+                } else {
+                    self.confirm_armed = true;
+                }
+            }
+            Action::Discard => {
+                if let Some(t) = self.selected_tile() {
+                    self.discard(t);
+                }
             }
             Action::Tsumogiri => {
                 if let Some(d) = drawn {
-                    if riichi_mode && !self.legal_cache.iter().any(|l| l.kind() == d.kind()) {
-                        self.status = "その牌ではテンパイしません".into();
-                        return;
-                    }
-                    if riichi_mode {
-                        self.send(ClientMsg::Reach);
-                        self.game.riichi_pending = true;
-                    }
-                    self.act(ClientMsg::Discard(d));
+                    self.discard(d);
                 }
             }
             Action::Riichi if offers & offer::RIICHI != 0 => {
@@ -320,12 +410,19 @@ impl App {
                     self.mode = Mode::RiichiSelect;
                     if let Some(first) = self.legal_cache.first().copied() {
                         if !self.selected_tile().map(|t| self.legal_cache.iter().any(|l| l.kind() == t.kind())).unwrap_or(false) {
-                            self.cursor = self.game.hand.iter().position(|t| t.kind() == first.kind()).unwrap_or(max);
+                            let i = self.game.hand.iter().position(|t| t.kind() == first.kind()).unwrap_or(max);
+                            self.set_cursor(i);
                         }
                     }
                 }
             }
-            Action::Cancel => self.mode = Mode::Normal,
+            Action::Cancel => {
+                if riichi_mode {
+                    self.mode = Mode::Normal;
+                } else {
+                    self.reset_selection();
+                }
+            }
             Action::Tsumo if offers & offer::TSUMO != 0 => self.act(ClientMsg::Tsumo),
             Action::Kan if offers & offer::KAN != 0 => {
                 let options: Vec<(String, ClientMsg)> = self
@@ -439,7 +536,17 @@ impl App {
                     match p.kind {
                         PendingKind::OurTurn { .. } => {
                             parts.push(format!("[{}] 移動", k(Action::Left) + "/" + &k(Action::Right)));
-                            parts.push(format!("[{}] 捨てる", k(Action::Confirm)));
+                            parts.push(format!("[{}] 絞る", k(Action::SplitLeft) + "/" + &k(Action::SplitRight)));
+                            if !self.sel_history.is_empty() {
+                                parts.push(format!("[{}] 戻す", k(Action::UndoSplit)));
+                            }
+                            if self.confirm_armed {
+                                parts.push(format!("[{}] もう一度でツモ切り", k(Action::Confirm)));
+                            } else if self.selected_tile().is_some() {
+                                parts.push(format!("[{}] 捨てる", k(Action::Confirm)));
+                            } else {
+                                parts.push(format!("[{}×2] ツモ切り", k(Action::Confirm)));
+                            }
                             if self.game.drawn.is_some() {
                                 parts.push(format!("[{}] ツモ切り", k(Action::Tsumogiri)));
                             }
@@ -520,9 +627,12 @@ impl App {
         let mut y = r.top() + fs * 1.5;
         let rows: Vec<(String, &str)> = vec![
             (self.keymap.keys_for(Action::Left) + " / " + &self.keymap.keys_for(Action::Right), "手牌の選択を移動"),
+            (self.keymap.keys_for(Action::SplitLeft) + " / " + &self.keymap.keys_for(Action::SplitRight), "選択を左半分 / 右半分に絞る"),
+            (self.keymap.keys_for(Action::UndoSplit), "絞り込みを一つ戻す"),
             (self.keymap.keys_for(Action::First) + " / " + &self.keymap.keys_for(Action::Last), "先頭 / 末尾へ"),
             (self.keymap.keys_for(Action::SelectDrawn), "ツモ牌を選択"),
-            (self.keymap.keys_for(Action::Confirm), "選択牌を捨てる / 決定"),
+            (self.keymap.keys_for(Action::Confirm), "選択牌を捨てる / 決定 (絞り切る前に2回でツモ切り)"),
+            (self.keymap.keys_for(Action::ToggleTileStyle), "牌の絵柄を切替 (伝統 / 数字)"),
             (self.keymap.keys_for(Action::Tsumogiri), "ツモ切り"),
             (self.keymap.keys_for(Action::Riichi), "リーチ (選択モード切替)"),
             (self.keymap.keys_for(Action::Tsumo), "ツモ和了"),
@@ -608,12 +718,16 @@ impl eframe::App for App {
             .show(root, |ui| {
                 let rect = ui.max_rect();
                 match self.game.phase {
+                    Phase::Lobby | Phase::Queued if self.opts.tilesheet => draw_tilesheet(ui, rect),
                     Phase::Lobby | Phase::Queued => self.draw_lobby(ui, rect),
                     _ => {
-                        let lay = draw::Layout::new(rect);
+                        let lay = draw::Layout::new(rect, self.tile_style);
+                        let split_labels = (self.keymap.keys_for(Action::SplitLeft), self.keymap.keys_for(Action::SplitRight));
                         let view = draw::View {
                             game: &self.game,
-                            cursor: self.cursor,
+                            sel: self.sel,
+                            sel_drawn: self.sel_drawn,
+                            split_labels: (&split_labels.0, &split_labels.1),
                             riichi_mode: matches!(self.mode, Mode::RiichiSelect),
                             legal: &self.legal_cache,
                             timer_fraction: self.timer_fraction(),
@@ -641,6 +755,33 @@ impl eframe::App for App {
                     self.draw_help(ui, rect);
                 }
             });
+    }
+}
+
+/// Where `[lo, hi)` splits when narrowing: the left half takes the extra tile on odd counts.
+pub fn split_point(lo: usize, hi: usize) -> usize {
+    lo + (hi - lo).div_ceil(2)
+}
+
+/// Every tile kind (plus red fives) in both styles, at hand size and discard size.
+fn draw_tilesheet(ui: &mut egui::Ui, rect: Rect) {
+    let p = ui.painter();
+    let ids: Vec<Tile> = (0..34u8).map(|k| Tile(k * 4 + 1)).chain([Tile(16), Tile(52), Tile(88)]).collect();
+    let mut y = rect.top() + 20.0;
+    for style in [TileStyle::Traditional, TileStyle::Modern] {
+        for h in [96.0f32, 60.0] {
+            let w = h * 0.72;
+            let mut x = rect.left() + 20.0;
+            for (i, t) in ids.iter().enumerate() {
+                if i > 0 && i % 9 == 0 && i < 27 {
+                    x += w * 0.4;
+                }
+                draw::tile(p, Rect::from_min_size(pos2(x, y), vec2(w, h)), Some(*t), style, draw::TileOpts::default());
+                x += w + 3.0;
+            }
+            y += h + 14.0;
+        }
+        y += 20.0;
     }
 }
 

@@ -45,6 +45,14 @@ struct Args {
     /// Echo every frame sent and received to stderr.
     #[arg(short, long)]
     verbose: bool,
+
+    /// Tile artwork: "traditional" (real-set faces) or "modern" (numerals). Toggle in-game with v / F2.
+    #[arg(long, default_value = "traditional")]
+    tiles: String,
+
+    /// Show every tile in both styles instead of the lobby (artwork check).
+    #[arg(long)]
+    tilesheet: bool,
 }
 
 fn main() -> eframe::Result {
@@ -60,6 +68,8 @@ fn main() -> eframe::Result {
         auto_join: args.join,
         autoplay: args.autoplay,
         verbose: args.verbose,
+        tile_style: if args.tiles.starts_with('m') { ui::face::TileStyle::Modern } else { ui::face::TileStyle::Traditional },
+        tilesheet: args.tilesheet,
     };
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]).with_title("天鳳 / mahjong"),
