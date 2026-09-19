@@ -334,7 +334,8 @@ pub fn parse(raw: &str) -> Option<ServerMsg> {
 #[derive(Clone, Debug, PartialEq)]
 #[allow(dead_code)]
 pub enum ClientMsg {
-    Helo { name: String, sx: char },
+    /// `gpid` = last game id to rejoin a running game after a disconnect.
+    Helo { name: String, sx: char, gpid: Option<String> },
     /// `t` = "lobby,type" or None to cancel a queued join.
     Join { t: Option<String> },
     Gok,
@@ -361,7 +362,8 @@ impl ClientMsg {
     /// Wire representation: JSON for tagged messages, raw XML strings for the legacy ones.
     pub fn to_frame(&self) -> String {
         let v = match self {
-            ClientMsg::Helo { name, sx } => json!({"tag":"HELO","name":name,"sx":sx.to_string()}),
+            ClientMsg::Helo { name, sx, gpid: None } => json!({"tag":"HELO","name":name,"sx":sx.to_string()}),
+            ClientMsg::Helo { name, sx, gpid: Some(g) } => json!({"tag":"HELO","name":name,"sx":sx.to_string(),"gpid":g}),
             ClientMsg::Join { t: Some(t) } => json!({"tag":"JOIN","t":t}),
             ClientMsg::Join { t: None } => json!({"tag":"JOIN"}),
             ClientMsg::Gok => json!({"tag":"GOK"}),
@@ -387,7 +389,7 @@ impl ClientMsg {
 
     /// True if the server is waiting on this message to advance the game.
     pub fn is_action(&self) -> bool {
-        !matches!(self, ClientMsg::KeepAlive | ClientMsg::Chat(_) | ClientMsg::Helo { .. } | ClientMsg::Join { .. })
+        !matches!(self, ClientMsg::KeepAlive | ClientMsg::Chat(_) | ClientMsg::Helo { .. } | ClientMsg::Join { .. } | ClientMsg::Gok)
     }
 }
 

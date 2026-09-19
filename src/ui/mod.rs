@@ -1,9 +1,13 @@
 //! The eframe application: input handling, state, and screen composition.
 
+pub mod canvas;
 pub mod draw;
 pub mod face;
 
 use crate::game::{GameState, PendingKind, Phase};
+use crate::hand;
+use crate::score;
+use crate::tile::counts;
 use face::TileStyle;
 use crate::keys::{Action, Keymap};
 use crate::net::{self, Link, NetEvent};
@@ -21,6 +25,7 @@ pub struct Options {
     pub replay_delay_ms: u64,
     pub auto_join: Option<u8>,
     pub autoplay: bool,
+    pub autoplay_delay_ms: u64,
     pub verbose: bool,
     pub tile_style: TileStyle,
     pub tilesheet: bool,
@@ -74,6 +79,23 @@ pub struct App {
     queued: Option<String>,
     result_shown_at: Option<Instant>,
     legal_cache: Vec<Tile>,
+    auto_pass: bool,
+    auto_discard: bool,
+    auto_win: bool,
+    /// Cached per-frame analysis (info panel, furiten warnings), rebuilt when the hand changes.
+    analysis: Analysis,
+    /// Last known game id for rejoining after a disconnect.
+    rejoin_gpid: Option<String>,
+    /// Wall-clock of an automatic reconnect attempt, so we don't spin.
+    reconnect_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Analysis {
+    key: (Vec<Tile>, Option<Tile>, bool, u8, u32),
+    info: draw::Info,
+    furiten_warn: Vec<bool>,
+    furiten_now: bool,
 }
 
 impl App {
@@ -100,6 +122,12 @@ impl App {
             queued: None,
             result_shown_at: None,
             legal_cache: Vec::new(),
+            auto_pass: false,
+            auto_discard: false,
+            auto_win: false,
+            analysis: Analysis::default(),
+            rejoin_gpid: None,
+            reconnect_at: None,
         }
     }
 
@@ -134,14 +162,20 @@ impl App {
         self.sel_history.clear();
     }
 
-    fn reconnect(&mut self, ctx: &egui::Context) {
+    /// Open a fresh connection. With `rejoin`, HELO carries the last game id so the server
+    /// puts us back into a running game (REINIT follows).
+    fn reconnect(&mut self, ctx: &egui::Context, rejoin: bool) {
         self.link = open_link(&self.opts, ctx.clone());
+        if !rejoin {
+            self.rejoin_gpid = None;
+        }
         self.game = GameState::default();
         self.connected = false;
         self.closed = None;
         self.queued = None;
         self.mode = Mode::Normal;
-        self.status = "connecting…".into();
+        self.reconnect_at = None;
+        self.status = if rejoin { "再接続中…".into() } else { "connecting…".into() };
     }
 
     fn handle_net(&mut self, ctx: &egui::Context) {
@@ -150,7 +184,7 @@ impl App {
                 NetEvent::Connected => {
                     self.connected = true;
                     self.status = "connected".into();
-                    let msg = ClientMsg::Helo { name: self.opts.name.clone(), sx: self.opts.sx };
+                    let msg = ClientMsg::Helo { name: self.opts.name.clone(), sx: self.opts.sx, gpid: self.rejoin_gpid.clone() };
                     self.send(msg);
                 }
                 NetEvent::Sent(frame) => self.push_log(format!(">> {frame}")),
@@ -158,6 +192,12 @@ impl App {
                     self.closed = Some(why.clone());
                     self.status = format!("disconnected: {why}");
                     self.push_log(format!("-- closed: {why}"));
+                    // mid-game drop: try to get back in automatically
+                    let mid_game = matches!(self.game.phase, Phase::Playing | Phase::Starting | Phase::RoundEnd);
+                    if mid_game && self.opts.replay.is_none() && why != "bye" {
+                        self.rejoin_gpid = self.game.gpid.clone();
+                        self.reconnect_at = Some(Instant::now() + Duration::from_secs(2));
+                    }
                 }
                 NetEvent::Received { raw, msg } => {
                     self.push_log(format!("<< {raw}"));
@@ -184,6 +224,7 @@ impl App {
             ServerMsg::Go { .. } => {
                 self.send(ClientMsg::Gok);
                 self.queued = None;
+                self.rejoin_gpid = None;
                 self.status = "game found".into();
             }
             ServerMsg::Taikyoku { .. } => self.send(ClientMsg::NextReady),
@@ -228,6 +269,34 @@ impl App {
                 Action::ToggleTileStyle => {
                     self.tile_style = self.tile_style.toggle();
                     self.status = format!("牌の表示: {}", self.tile_style.label());
+                }
+                Action::ToggleAutoPass => {
+                    self.auto_pass = !self.auto_pass;
+                    self.status = format!("自動スルー: {}", on_off(self.auto_pass));
+                }
+                Action::ToggleAutoDiscard => {
+                    self.auto_discard = !self.auto_discard;
+                    self.status = format!("リーチ後自動ツモ切り: {}", on_off(self.auto_discard));
+                }
+                Action::ToggleAutoWin => {
+                    self.auto_win = !self.auto_win;
+                    self.status = format!("自動和了: {}", on_off(self.auto_win));
+                }
+                Action::CopyLog => {
+                    if let Some(url) = self.game.log_url() {
+                        ctx.copy_text(url.clone());
+                        self.status = format!("コピーしました: {url}");
+                    } else {
+                        self.status = "牌譜はまだありません".into();
+                    }
+                }
+                Action::Reconnect if self.opts.replay.is_none() => {
+                    let rejoin = self.game.gpid.is_some() && self.game.phase != Phase::GameOver;
+                    if rejoin {
+                        self.rejoin_gpid = self.game.gpid.clone();
+                    }
+                    self.send(ClientMsg::Bye);
+                    self.reconnect(ctx, rejoin);
                 }
                 Action::Help => self.show_help = true,
                 Action::Quit if self.game.phase == Phase::Lobby || self.game.phase == Phase::GameOver || self.closed.is_some() => {
@@ -277,7 +346,7 @@ impl App {
             Phase::GameOver => {
                 if a == Action::Confirm {
                     self.send(ClientMsg::Bye);
-                    self.reconnect(ctx);
+                    self.reconnect(ctx, false);
                 }
             }
             Phase::Starting => {}
@@ -496,7 +565,10 @@ impl App {
 
     fn claim_key(&mut self, a: Action, tile: Tile, offers: u8) {
         match a {
-            Action::Pass | Action::Cancel => self.act(ClientMsg::Pass),
+            Action::Pass | Action::Cancel => {
+                self.game.note_pass();
+                self.act(ClientMsg::Pass);
+            }
             // Enter accepts: directly when there is one thing to do, otherwise through a menu
             Action::Confirm => {
                 let options = self.claim_menu(tile, offers);
@@ -527,10 +599,152 @@ impl App {
         }
     }
 
+    /// Apply the auto toggles to the pending decision.
+    fn auto_step(&mut self) {
+        let Some(p) = self.game.pending.clone() else { return };
+        if !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        match p.kind {
+            PendingKind::OurTurn { drawn } => {
+                if self.auto_win && p.offers & offer::TSUMO != 0 {
+                    self.act(ClientMsg::Tsumo);
+                } else if self.auto_discard && self.game.players[0].riichi && p.offers & (offer::TSUMO | offer::KAN) == 0 {
+                    if let Some(d) = drawn {
+                        if p.since.elapsed() >= Duration::from_millis(400) {
+                            self.act(ClientMsg::Discard(d));
+                        }
+                    }
+                }
+            }
+            PendingKind::Claim { .. } => {
+                if self.auto_win && p.offers & offer::RON != 0 {
+                    self.act(ClientMsg::Ron);
+                } else if self.auto_pass && p.offers & offer::RON == 0 {
+                    self.act(ClientMsg::Pass);
+                }
+            }
+        }
+    }
+
+    /// Rebuild the info panel and furiten warnings when the hand or situation changed.
+    fn refresh_analysis(&mut self) {
+        let g = &self.game;
+        let key = (g.hand.clone(), g.drawn, g.players[0].riichi, g.pending_offers(), g.our_draws + (g.players.iter().map(|p| p.discards.len() as u32).sum::<u32>() << 8));
+        if key == self.analysis.key && g.phase == Phase::Playing {
+            return;
+        }
+        self.analysis.key = key;
+        self.analysis.info = draw::Info::default();
+        self.analysis.furiten_warn.clear();
+        self.analysis.furiten_now = false;
+        if g.phase != Phase::Playing {
+            return;
+        }
+        let visible = g.visible_counts();
+        let remaining = |k: u8| 4u8.saturating_sub(visible[k as usize]);
+        let melds = &g.players[0].melds;
+        let mut info = draw::Info::default();
+
+        let holding_14 = g.drawn.is_some() || g.hand.len() % 3 == 2;
+        if holding_14 {
+            // can we win on the drawn tile right now?
+            let all = g.all_tiles();
+            let win_tile = g.drawn.unwrap_or(*all.last().unwrap());
+            if hand::is_complete(&counts(&all)) {
+                if let Some(s) = score::score(&all, melds, win_tile, &g.win_context(true)) {
+                    info.title = format!("和了形  {}", if s.is_yakuman() { "役満".to_string() } else { format!("{}翻{}符", s.han, s.fu) });
+                    info.lines = score_lines(&s, true);
+                } else {
+                    info.title = "和了形 (役なし)".into();
+                    info.title_color = Some(draw::CLAIM);
+                }
+            }
+            // furiten warnings per slot
+            let mut warn = Vec::new();
+            for (i, t) in g.hand.iter().enumerate() {
+                let (w, f) = g.after_discard(*t);
+                warn.push(!w.is_empty() && f);
+                let _ = i;
+            }
+            if let Some(d) = g.drawn {
+                let (w, f) = g.after_discard(d);
+                warn.push(!w.is_empty() && f);
+            }
+            self.analysis.furiten_warn = warn;
+            // waits after discarding the selected tile (or the best candidate) when tenpai
+            if info.title.is_empty() {
+                let sel = self.selected_tile().or(g.drawn);
+                let cand: Vec<Tile> = sel.into_iter().chain(g.riichi_discards()).collect();
+                if let Some(t) = cand.iter().find(|t| !g.after_discard(**t).0.is_empty()) {
+                    let (w, f) = g.after_discard(*t);
+                    let thirteen: Vec<Tile> = {
+                        let mut v = g.all_tiles();
+                        if let Some(pos) = v.iter().position(|x| x == t) {
+                            v.remove(pos);
+                        }
+                        v
+                    };
+                    info.title = format!("{} 切りでテンパイ{}", t.short(), if f { "（振聴）" } else { "" });
+                    if f {
+                        info.title_color = Some(draw::RED);
+                    }
+                    let mut ctx_r = g.win_context(false);
+                    ctx_r.riichi = ctx_r.riichi || matches!(self.mode, Mode::RiichiSelect);
+                    for k in w {
+                        let win = Tile(k * 4 + 1);
+                        let mut full = thirteen.clone();
+                        full.push(win);
+                        let summary = match score::score(&full, melds, win, &ctx_r) {
+                            Some(s) => format!("{} {}", yaku_summary(&s), points_summary(&s)),
+                            None => "役なし".into(),
+                        };
+                        info.waits.push(draw::WaitInfo { kind: k, remaining: remaining(k), summary });
+                    }
+                } else {
+                    let sh = g.shanten();
+                    info.title = if sh <= 0 { "テンパイ".into() } else { format!("{sh}向聴") };
+                    info.title_color = Some(draw::TEXT_DIM);
+                }
+            }
+        } else {
+            // 13 tiles: show waits and what each would score on ron / tsumo
+            let w = g.waits();
+            if !w.is_empty() {
+                let furiten = g.furiten_now();
+                self.analysis.furiten_now = furiten;
+                info.title = if furiten { "テンパイ（振聴）".into() } else { "テンパイ".into() };
+                if furiten {
+                    info.title_color = Some(draw::RED);
+                }
+                let ctx_r = g.win_context(false);
+                let ctx_t = g.win_context(true);
+                for k in w {
+                    let win = Tile(k * 4 + 1);
+                    let mut full = g.hand.clone();
+                    full.push(win);
+                    let ron = score::score(&full, melds, win, &ctx_r);
+                    let tsumo = score::score(&full, melds, win, &ctx_t);
+                    let summary = match (ron, tsumo) {
+                        (Some(r), Some(t)) => format!("{}  ロン{} / ツモ{}", yaku_summary(&r), r.ron, tsumo_summary(&t)),
+                        (None, Some(t)) => format!("{}  ツモのみ {}", yaku_summary(&t), tsumo_summary(&t)),
+                        _ => "役なし".into(),
+                    };
+                    info.waits.push(draw::WaitInfo { kind: k, remaining: remaining(k), summary });
+                }
+            } else {
+                let sh = g.shanten();
+                info.title = format!("{sh}向聴");
+                info.title_color = Some(draw::TEXT_DIM);
+            }
+        }
+        self.analysis.info = info;
+    }
+
     /// Test helper: play like the probe script does, after a short pause so the state is visible.
     fn autoplay_step(&mut self) {
         let Some(p) = self.game.pending.clone() else { return };
-        if p.since.elapsed() < Duration::from_millis(600) {
+        if p.since.elapsed() < Duration::from_millis(self.opts.autoplay_delay_ms) {
             return;
         }
         match p.kind {
@@ -696,6 +910,11 @@ impl App {
             (self.keymap.keys_for(Action::Nuki), "北抜き (三麻)"),
             ("1-9".into(), "メニュー / ロビーの選択"),
             (self.keymap.keys_for(Action::Cancel), "キャンセル / 戻る"),
+            (self.keymap.keys_for(Action::ToggleAutoPass), "自動スルー 切替"),
+            (self.keymap.keys_for(Action::ToggleAutoDiscard), "リーチ後の自動ツモ切り 切替"),
+            (self.keymap.keys_for(Action::ToggleAutoWin), "自動和了 切替"),
+            (self.keymap.keys_for(Action::CopyLog), "牌譜URLをコピー"),
+            (self.keymap.keys_for(Action::Reconnect), "再接続 (対局中なら復帰)"),
             (self.keymap.keys_for(Action::ToggleLog), "通信ログ表示"),
             (self.keymap.keys_for(Action::Help), "このヘルプ"),
             (self.keymap.keys_for(Action::Quit), "終了 (ロビー時)"),
@@ -718,6 +937,15 @@ impl eframe::App for App {
 
         if self.opts.autoplay {
             self.autoplay_step();
+        }
+        self.auto_step();
+        self.refresh_analysis();
+        if let Some(t) = self.reconnect_at {
+            if Instant::now() >= t {
+                self.reconnect(ctx, true);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
         }
         // auto-advance after a round result if the player walks away
         if self.game.phase == Phase::RoundEnd {
@@ -750,15 +978,24 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 let mut s = self.status.clone();
                 if let Some(w) = &self.closed {
-                    s = format!("切断: {w}   [{}] 終了", self.keymap.keys_for(Action::Quit));
+                    s = if self.reconnect_at.is_some() {
+                        format!("切断: {w}   再接続します…")
+                    } else {
+                        format!("切断: {w}   [{}] 再接続  [{}] 終了", self.keymap.keys_for(Action::Reconnect), self.keymap.keys_for(Action::Quit))
+                    };
                 }
-                if self.game.furiten {
-                    s.push_str("   フリテン");
+                let mut autos = Vec::new();
+                if self.auto_pass {
+                    autos.push("自動スルー");
                 }
-                let waits = self.game.waits();
-                if !waits.is_empty() && self.game.phase == Phase::Playing {
-                    let w: Vec<String> = waits.iter().map(|k| crate::tile::short_of_kind(*k, false)).collect();
-                    s.push_str(&format!("   待ち: {}", w.join(" ")));
+                if self.auto_discard {
+                    autos.push("自動ツモ切り");
+                }
+                if self.auto_win {
+                    autos.push("自動和了");
+                }
+                if !autos.is_empty() {
+                    s.push_str(&format!("   [{}]", autos.join(" ")));
                 }
                 ui.label(egui::RichText::new(s).size(13.0).color(Color32::from_gray(180)));
             });
@@ -782,6 +1019,9 @@ impl eframe::App for App {
                             riichi_mode: matches!(self.mode, Mode::RiichiSelect),
                             legal: &self.legal_cache,
                             timer_fraction: self.timer_fraction(),
+                            furiten_warn: &self.analysis.furiten_warn,
+                            furiten_now: self.analysis.furiten_now,
+                            info: &self.analysis.info,
                         };
                         draw::table(ui.painter(), &lay, &view);
                         if let Mode::Menu { title, options, cursor } = &self.mode {
@@ -814,6 +1054,67 @@ impl eframe::App for App {
                 }
             });
     }
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b { "ON" } else { "OFF" }
+}
+
+fn yaku_summary(s: &score::Score) -> String {
+    if s.is_yakuman() {
+        return s.yakuman.join(" ");
+    }
+    s.yaku.iter().map(|(n, h)| if *h > 1 { format!("{n}{h}") } else { n.clone() }).collect::<Vec<_>>().join(" ")
+}
+
+fn points_summary(s: &score::Score) -> String {
+    if s.limit.is_empty() { format!("{}翻{}符 {}", s.han, s.fu, s.ron) } else { format!("{} {}", s.limit, s.ron) }
+}
+
+fn tsumo_summary(s: &score::Score) -> String {
+    if s.tsumo.0 == s.tsumo.1 { format!("{}∀", s.tsumo.0) } else { format!("{}/{}", s.tsumo.0, s.tsumo.1) }
+}
+
+/// Full breakdown lines for the info panel: hand form, each yaku, each fu source, the arithmetic.
+fn score_lines(s: &score::Score, tsumo: bool) -> Vec<(String, Color32)> {
+    let mut v = Vec::new();
+    v.push((s.form.clone(), draw::TEXT_DIM));
+    for name in &s.yakuman {
+        v.push((format!("{name:<14} 役満"), draw::CURSOR));
+    }
+    for (name, han) in &s.yaku {
+        v.push((format!("{name:<14} {han}翻"), draw::TEXT));
+    }
+    if !s.is_yakuman() {
+        v.push((format!("{:<14} {}翻", "合計", s.han), draw::CURSOR));
+        for (what, fu) in &s.fu_lines {
+            v.push((format!("  {what:<12} {fu}符"), draw::TEXT_DIM));
+        }
+        if s.wait != score::Wait::Special {
+            v.push((format!("  {:<12} {}", "待ちの形", s.wait.label()), draw::TEXT_DIM));
+        }
+        let raw: u32 = s.fu_lines.iter().map(|(_, f)| *f as u32).sum();
+        if raw != s.fu as u32 {
+            v.push((format!("  {:<12} {raw} → {}符", "切り上げ", s.fu), draw::TEXT_DIM));
+        }
+        if s.limit.is_empty() {
+            v.push((format!("基本点 {}符 × 2^({}翻+2) = {}", s.fu, s.han, s.base_points), draw::TEXT));
+        } else {
+            v.push((format!("{}  基本点 {}", s.limit, s.base_points), draw::TEXT));
+        }
+    } else {
+        v.push((format!("基本点 {}", s.base_points), draw::TEXT));
+    }
+    if tsumo {
+        if s.tsumo.0 == s.tsumo.1 {
+            v.push((format!("ツモ {} オール  計 {}", s.tsumo.0, s.total), draw::CURSOR));
+        } else {
+            v.push((format!("ツモ 親{} 子{}  計 {}", s.tsumo.0, s.tsumo.1, s.total), draw::CURSOR));
+        }
+    } else {
+        v.push((format!("ロン {}  計 {}", s.ron, s.total), draw::CURSOR));
+    }
+    v
 }
 
 /// Where `[lo, hi)` splits when narrowing: the left half takes the extra tile on odd counts.

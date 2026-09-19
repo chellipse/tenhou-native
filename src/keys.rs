@@ -31,6 +31,14 @@ pub enum Action {
     /// Undo the last narrowing of the selection.
     UndoSplit,
     ToggleTileStyle,
+    /// Auto toggles: pass on calls, tsumogiri after riichi, win automatically.
+    ToggleAutoPass,
+    ToggleAutoDiscard,
+    ToggleAutoWin,
+    /// Copy the game log URL to the clipboard.
+    CopyLog,
+    /// Reconnect to the server (rejoins a running game).
+    Reconnect,
     ToggleLog,
     Help,
     Quit,
@@ -87,6 +95,11 @@ impl Default for Keymap {
             (Chord::plain(Key::U), UndoSplit),
             (Chord::plain(Key::V), ToggleTileStyle),
             (Chord::plain(Key::F2), ToggleTileStyle),
+            (Chord::plain(Key::F5), ToggleAutoPass),
+            (Chord::plain(Key::F6), ToggleAutoDiscard),
+            (Chord::plain(Key::F7), ToggleAutoWin),
+            (Chord::plain(Key::Y), CopyLog),
+            (Chord::ctrl(Key::R), Reconnect),
             (Chord::plain(Key::N), Pass),
             (Chord::plain(Key::Num9), Kyuushu),
             (Chord::shift(Key::U), Nuki),

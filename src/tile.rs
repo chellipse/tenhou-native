@@ -56,7 +56,7 @@ impl Tile {
         self.copy() == 0 && matches!(self.kind(), 4 | 13 | 22)
     }
 
-    /// Short notation: "5p", "0p" for red five, "E" "S" "W" "N" "P" "F" "C" for honors.
+    /// Short notation: "5p", "0p" for red five, 東南西北白發中 for honors.
     pub fn short(self) -> String {
         short_of_kind(self.kind(), self.is_red())
     }
@@ -87,12 +87,11 @@ pub fn number_of_kind(kind: u8) -> u8 {
 }
 
 pub fn short_of_kind(kind: u8, red: bool) -> String {
-    let honors = ["E", "S", "W", "N", "P", "F", "C"];
     match suit_of_kind(kind) {
         Suit::Man => format!("{}m", if red { 0 } else { number_of_kind(kind) }),
         Suit::Pin => format!("{}p", if red { 0 } else { number_of_kind(kind) }),
         Suit::Sou => format!("{}s", if red { 0 } else { number_of_kind(kind) }),
-        _ => honors[(kind - 27) as usize].to_string(),
+        _ => honor_glyph(kind).to_string(),
     }
 }
 
@@ -142,8 +141,8 @@ mod tests {
         assert_eq!(Tile(17).short(), "5m");
         assert_eq!(Tile(52).short(), "0p");
         assert_eq!(Tile(88).short(), "0s");
-        assert_eq!(Tile(108).short(), "E");
-        assert_eq!(Tile(135).short(), "C");
+        assert_eq!(Tile(108).short(), "東");
+        assert_eq!(Tile(135).short(), "中");
         assert_eq!(Tile(135).kind(), 33);
         assert!(Tile(35).is_terminal()); // 9m
         assert!(Tile(36).is_terminal()); // 1p

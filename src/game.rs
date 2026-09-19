@@ -86,6 +86,28 @@ pub struct GameState {
     pub log_id: Option<String>,
     pub uname: String,
     pub last_error: Option<u32>,
+    /// Server game id from GO, used to rejoin after a disconnect.
+    pub gpid: Option<String>,
+    /// Relative seat of the very first dealer (TAIKYOKU); gives our absolute seat for log links.
+    pub first_oya: Option<u8>,
+    /// Seat whose turn it is (last to draw or call).
+    pub turn: Option<u8>,
+    /// Most recent discard on the table: (seat, index into that seat's discards).
+    pub last_discard: Option<(u8, usize)>,
+    /// Our riichi is still within its ippatsu window.
+    pub ippatsu: bool,
+    /// We declined a ron this go-around (temporary furiten), or after riichi (permanent).
+    pub passed_ron: bool,
+    /// The tile we hold was drawn from the dead wall after our kan.
+    pub rinshan: bool,
+    /// Our next draw will be a rinshan draw.
+    rinshan_next: bool,
+    /// Any call happened this round (breaks double riichi / tenhou / chiihou).
+    pub any_call: bool,
+    pub our_draws: u32,
+    pub double_riichi: bool,
+    /// The claimable tile came from a kakan (chankan ron).
+    pub claim_is_kakan: bool,
 }
 
 impl Default for GameState {
@@ -112,6 +134,18 @@ impl Default for GameState {
             log_id: None,
             uname: String::new(),
             last_error: None,
+            gpid: None,
+            first_oya: None,
+            turn: None,
+            last_discard: None,
+            ippatsu: false,
+            passed_ron: false,
+            rinshan: false,
+            rinshan_next: false,
+            any_call: false,
+            our_draws: 0,
+            double_riichi: false,
+            claim_is_kakan: false,
         }
     }
 }
@@ -153,12 +187,15 @@ impl GameState {
         match msg {
             ServerMsg::Helo { uname, .. } => self.uname = uname.clone(),
             ServerMsg::Rejoin { .. } => self.phase = Phase::Queued,
-            ServerMsg::Go { game_type, lobby, .. } => {
+            ServerMsg::Go { game_type, lobby, gpid } => {
                 self.game_type = *game_type;
                 self.lobby = *lobby;
                 self.player_count = if self.is_sanma() { 3 } else { 4 };
                 self.phase = Phase::Starting;
                 self.final_scores = None;
+                if gpid.is_some() {
+                    self.gpid = gpid.clone();
+                }
             }
             ServerMsg::Un { names, dan, rate } => {
                 let full = names.iter().filter(|n| n.is_some()).count() >= 3;
@@ -175,15 +212,27 @@ impl GameState {
             }
             ServerMsg::Taikyoku { oya, log } => {
                 self.oya = *oya;
-                self.log_id = log.clone();
+                if self.first_oya.is_none() {
+                    self.first_oya = Some(*oya);
+                }
+                if log.is_some() {
+                    self.log_id = log.clone();
+                }
                 for p in &mut self.players {
                     p.connected = true;
                 }
             }
             ServerMsg::Init(d) => self.start_round(d),
             ServerMsg::Draw { who, tile, offers } => {
-                self.wall_remaining -= 1;
+                self.turn = Some(*who);
+                if self.rinshan_next && *who == 0 {
+                    self.rinshan = true;
+                    self.rinshan_next = false;
+                } else {
+                    self.wall_remaining -= 1;
+                }
                 if *who == 0 {
+                    self.our_draws += 1;
                     self.drawn = *tile;
                     self.pending = Some(Pending {
                         kind: PendingKind::OurTurn { drawn: *tile },
@@ -196,8 +245,10 @@ impl GameState {
             }
             ServerMsg::Discard { who, tile, tsumogiri, offers } => {
                 let who = *who as usize;
+                self.turn = Some(who as u8);
                 let riichi = std::mem::take(&mut self.players[who].riichi_declaring);
                 self.players[who].discards.push(Discard { tile: *tile, tsumogiri: *tsumogiri, riichi, called: false });
+                self.last_discard = Some((who as u8, self.players[who].discards.len() - 1));
                 if who == 0 {
                     self.remove_from_hand(*tile);
                     if let Some(d) = self.drawn.take() {
@@ -206,8 +257,16 @@ impl GameState {
                     }
                     self.pending = None;
                     self.riichi_pending = false;
+                    self.rinshan = false;
+                    if !riichi {
+                        self.ippatsu = false;
+                    }
+                    if !self.players[0].riichi {
+                        self.passed_ron = false;
+                    }
                 } else {
                     self.players[who].concealed = self.players[who].concealed.saturating_sub(1);
+                    self.claim_is_kakan = false;
                     self.pending = (*offers != 0).then(|| Pending {
                         kind: PendingKind::Claim { tile: *tile, from: who as u8 },
                         offers: *offers,
@@ -218,6 +277,13 @@ impl GameState {
             ServerMsg::Naki { who, m, offers } => {
                 let who = *who as usize;
                 let meld = meld::decode(*m);
+                self.turn = Some(who as u8);
+                self.any_call = true;
+                self.ippatsu = false;
+                if who == 0 && matches!(meld.kind, MeldKind::Ankan | MeldKind::Kakan | MeldKind::Daiminkan) {
+                    self.rinshan_next = true;
+                }
+                self.claim_is_kakan = who != 0 && meld.kind == MeldKind::Kakan;
                 // grey out the claimed discard
                 if let Some(called) = meld.called {
                     let from = (who as u8 + meld.from) % 4;
@@ -268,9 +334,17 @@ impl GameState {
             ServerMsg::Reach { who, step, scores } => {
                 let p = &mut self.players[*who as usize];
                 match step {
-                    1 => p.riichi_declaring = true,
+                    1 => {
+                        p.riichi_declaring = true;
+                        if *who == 0 {
+                            self.double_riichi = !self.any_call && self.players[0].discards.is_empty();
+                        }
+                    }
                     _ => {
                         p.riichi = true;
+                        if *who == 0 {
+                            self.ippatsu = true;
+                        }
                         self.riichi_sticks += 1;
                         if let Some(s) = scores {
                             for i in 0..4 {
@@ -318,6 +392,16 @@ impl GameState {
         self.drawn = None;
         self.hand = d.hand.clone();
         self.hand.sort();
+        self.turn = None;
+        self.last_discard = None;
+        self.ippatsu = false;
+        self.passed_ron = false;
+        self.rinshan = false;
+        self.rinshan_next = false;
+        self.any_call = false;
+        self.our_draws = 0;
+        self.double_riichi = false;
+        self.claim_is_kakan = false;
         let n = self.player_count;
         self.wall_remaining = if n == 3 { 108 - 14 - 13 * 3 } else { 136 - 14 - 13 * 4 };
         for i in 0..4 {
@@ -399,6 +483,105 @@ impl GameState {
 
     pub fn is_our_turn(&self) -> bool {
         matches!(self.pending, Some(Pending { kind: PendingKind::OurTurn { .. }, .. }))
+    }
+
+    pub fn pending_offers(&self) -> u8 {
+        self.pending.as_ref().map(|p| p.offers).unwrap_or(0)
+    }
+
+    /// Record that we let a ron offer go by.
+    pub fn note_pass(&mut self) {
+        if let Some(p) = &self.pending {
+            if p.offers & crate::protocol::offer::RON != 0 {
+                self.passed_ron = true;
+            }
+        }
+    }
+
+    /// Our absolute seat index in the game log (0 = first dealer).
+    pub fn log_seat(&self) -> u8 {
+        (4 - self.first_oya.unwrap_or(0)) % 4
+    }
+
+    pub fn log_url(&self) -> Option<String> {
+        self.log_id.as_ref().map(|id| format!("https://tenhou.net/0/?log={id}&tw={}", self.log_seat()))
+    }
+
+    /// Tiles per kind that are visible to us (our hand, all discards, melds, dora indicators).
+    pub fn visible_counts(&self) -> [u8; 34] {
+        let mut c = counts(&self.all_tiles());
+        for p in &self.players {
+            for d in &p.discards {
+                c[d.tile.kind() as usize] += 1;
+            }
+            for m in &p.melds {
+                for t in &m.tiles {
+                    c[t.kind() as usize] += 1;
+                }
+            }
+        }
+        for t in &self.dora_indicators {
+            c[t.kind() as usize] += 1;
+        }
+        c
+    }
+
+    /// Whether waiting on `waits` (kinds) is furiten because of our own pond.
+    pub fn pond_furiten(&self, waits: &[u8]) -> bool {
+        self.players[0].discards.iter().any(|d| waits.contains(&d.tile.kind()))
+    }
+
+    /// Current furiten state for our 13-tile hand (pond, or a passed ron).
+    pub fn furiten_now(&self) -> bool {
+        let w = self.waits();
+        if w.is_empty() {
+            return false;
+        }
+        self.furiten || self.passed_ron || self.pond_furiten(&w)
+    }
+
+    /// Would discarding `t` from the 14 tiles leave a tenpai hand that is furiten?
+    /// Returns (tenpai, furiten).
+    pub fn after_discard(&self, t: Tile) -> (Vec<u8>, bool) {
+        let mut c = counts(&self.all_tiles());
+        if c[t.kind() as usize] == 0 {
+            return (Vec::new(), false);
+        }
+        c[t.kind() as usize] -= 1;
+        let w = hand::waits(&c);
+        if w.is_empty() {
+            return (w, false);
+        }
+        let furiten = w.contains(&t.kind()) || self.pond_furiten(&w) || self.passed_ron;
+        (w, furiten)
+    }
+
+    /// Scoring context for a win right now (`tsumo` = on our draw, else ron on the pending claim).
+    pub fn win_context(&self, tsumo: bool) -> crate::score::WinContext {
+        crate::score::WinContext {
+            seat_wind: self.seat_wind(0),
+            round_wind: self.round_wind(),
+            tsumo,
+            riichi: self.players[0].riichi || self.riichi_pending,
+            double_riichi: self.players[0].riichi && self.double_riichi,
+            ippatsu: self.ippatsu,
+            haitei: tsumo && self.wall_remaining <= 0,
+            houtei: !tsumo && self.wall_remaining <= 0,
+            rinshan: tsumo && self.rinshan,
+            chankan: !tsumo && self.claim_is_kakan,
+            tenhou: tsumo && self.our_draws == 1 && !self.any_call && self.seat_wind(0) == 0 && self.players.iter().all(|p| p.discards.is_empty()),
+            chiihou: tsumo && self.our_draws == 1 && !self.any_call && self.seat_wind(0) != 0 && self.players[0].discards.is_empty(),
+            dora_indicators: self.dora_indicators.clone(),
+            ura_indicators: Vec::new(),
+            honba: self.honba,
+            riichi_sticks: self.riichi_sticks,
+        }
+    }
+
+    pub fn shanten(&self) -> i8 {
+        let tiles = if self.hand.len() % 3 == 2 { self.hand.clone() } else { self.all_tiles() };
+        let melds = self.players[0].melds.iter().filter(|m| m.kind != MeldKind::Nuki).count();
+        hand::shanten(&counts(&tiles), melds)
     }
 
     /// Pairs of our tiles usable for a pon on `tile` (distinct only when a red five is involved).

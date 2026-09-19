@@ -5,6 +5,7 @@ mod meld;
 mod names;
 mod net;
 mod protocol;
+mod score;
 mod tile;
 mod ui;
 
@@ -42,6 +43,10 @@ struct Args {
     #[arg(long)]
     autoplay: bool,
 
+    /// Pause before each automatic move, in milliseconds.
+    #[arg(long, default_value_t = 600)]
+    autoplay_delay: u64,
+
     /// Echo every frame sent and received to stderr.
     #[arg(short, long)]
     verbose: bool,
@@ -67,6 +72,7 @@ fn main() -> eframe::Result {
         replay_delay_ms: args.replay_delay,
         auto_join: args.join,
         autoplay: args.autoplay,
+        autoplay_delay_ms: args.autoplay_delay,
         verbose: args.verbose,
         tile_style: if args.tiles.starts_with('m') { ui::face::TileStyle::Modern } else { ui::face::TileStyle::Traditional },
         tilesheet: args.tilesheet,

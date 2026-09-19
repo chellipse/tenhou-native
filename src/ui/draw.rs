@@ -1,5 +1,7 @@
-//! Painting of tiles and the table.
+//! Painting of tiles and the table. Every seat is drawn in its own frame so opponents' tiles
+//! face them, riichi tiles lie sideways, and called tiles are turned.
 
+use super::canvas::{Canvas, Rot, upright_rect};
 use super::face::{self, TileStyle};
 use crate::game::{GameState, PendingKind, Phase, RoundResult};
 use crate::meld::{Meld, MeldKind};
@@ -24,31 +26,61 @@ pub const LEGAL: Color32 = Color32::from_rgb(0x6c, 0xf0, 0x8a);
 pub const CLAIM: Color32 = Color32::from_rgb(0xff, 0x8c, 0x3a);
 pub const TEXT: Color32 = Color32::from_rgb(0xf0, 0xf0, 0xea);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(0xb0, 0xc8, 0xb8);
+pub const PANEL: Color32 = Color32::from_rgba_premultiplied(8, 22, 15, 225);
 
 #[derive(Copy, Clone, Default)]
 pub struct TileOpts {
     pub outline: Option<Color32>,
     pub dim: bool,
+    pub rot: Rot,
 }
 
-/// Draw a tile face (or a face-down tile if `tile` is None) filling `rect`.
+/// Draw a tile (face-down if `tile` is None) so that it fills `rect` after rotation.
 pub fn tile(p: &Painter, rect: Rect, tile: Option<Tile>, style: TileStyle, opts: TileOpts) {
-    let r = CornerRadius::same((rect.width() * 0.12).clamp(2.0, 8.0) as u8);
-    let Some(t) = tile else {
-        p.rect(rect, r, BACK, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-        let inner = rect.shrink(rect.width() * 0.18);
-        p.rect_stroke(inner, r, Stroke::new(1.0, FELT_DARK), StrokeKind::Inside);
-        return;
-    };
-    let fill = if opts.dim { IVORY_DIM } else { IVORY };
-    p.rect(rect, r, fill, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-    if let Some(c) = opts.outline {
-        p.rect_stroke(rect.expand(1.5), r, Stroke::new(2.5, c), StrokeKind::Outside);
+    let up = upright_rect(rect, opts.rot);
+    let radius = (up.width() * 0.12).clamp(2.0, 8.0);
+    let mut cv = Canvas::new();
+    match tile {
+        None => {
+            cv.rect(up, radius, BACK, Stroke::new(1.0, BORDER));
+            cv.rect_stroke(up.shrink(up.width() * 0.18), radius, Stroke::new(1.0, FELT_DARK), StrokeKind::Inside);
+        }
+        Some(t) => {
+            let fill = if opts.dim { IVORY_DIM } else { IVORY };
+            cv.rect(up, radius, fill, Stroke::new(1.0, BORDER));
+            if let Some(c) = opts.outline {
+                cv.rect_stroke(up.expand(1.5), radius, Stroke::new(2.5, c), StrokeKind::Outside);
+            }
+            face::paint(&mut cv, up, t, style, opts.dim);
+        }
     }
-    face::paint(p, rect, t, style, opts.dim);
+    cv.finish(p, opts.rot, rect.center());
 }
 
-/// Geometry of the table for a given available rect.
+/// A seat's coordinate frame: `x` runs to the player's right, `y` toward the player.
+#[derive(Copy, Clone)]
+pub struct Frame {
+    pub origin: Pos2,
+    pub ex: Vec2,
+    pub ey: Vec2,
+    pub rot: Rot,
+}
+
+impl Frame {
+    pub fn point(&self, x: f32, y: f32) -> Pos2 {
+        self.origin + self.ex * x + self.ey * y
+    }
+
+    pub fn rect(&self, local: Rect) -> Rect {
+        Rect::from_two_pos(self.point(local.min.x, local.min.y), self.point(local.max.x, local.max.y))
+    }
+
+    /// Rotation for a tile lying sideways relative to this player (riichi / called tile).
+    pub fn sideways(&self) -> Rot {
+        self.rot.plus(Rot::R270)
+    }
+}
+
 pub struct Layout {
     pub rect: Rect,
     pub center: Pos2,
@@ -58,47 +90,45 @@ pub struct Layout {
     pub center_box: Rect,
     pub gap: f32,
     pub style: TileStyle,
+    pub panel_width: f32,
 }
 
 impl Layout {
     pub fn new(rect: Rect, style: TileStyle) -> Layout {
-        let unit = (rect.height() / 11.5).min(rect.width() / 18.0).clamp(28.0, 120.0);
+        let unit = (rect.height() / 12.0).min(rect.width() / 20.0).clamp(28.0, 120.0);
         let hand = vec2(unit * 0.72, unit);
         let disc = vec2(unit * 0.72 * 0.62, unit * 0.62);
         let small = vec2(unit * 0.72 * 0.52, unit * 0.52);
         let gap = unit * 0.25;
-        let center = pos2(rect.center().x, rect.center().y - unit * 0.55);
+        let center = pos2(rect.center().x, rect.center().y - unit * 0.45);
         let cb = Rect::from_center_size(center, vec2(disc.x * 6.0 + gap * 2.0, disc.y * 6.0 + gap * 2.0));
-        Layout { rect, center, hand, disc, small, center_box: cb, gap, style }
+        Layout { rect, center, hand, disc, small, center_box: cb, gap, style, panel_width: (rect.width() * 0.26).clamp(300.0, 460.0) }
     }
 
-    /// Face-down opponent tile size.
     pub fn back(&self) -> Vec2 {
         self.small * 0.85
     }
 
-    /// Top edge of toimen's face-down hand.
-    pub fn top_hand_y(&self) -> f32 {
-        self.center_box.top() - self.gap * 1.5 - self.disc.y * 3.0 - self.back().y
-    }
-
-    /// Right edge of toimen's hand row when it has 13 tiles (label anchor).
-    pub fn top_hand_x1(&self) -> f32 {
-        self.center.x + self.back().x * 13.0 / 2.0
-    }
-
-    /// Left x of the vertical face-down hand of a side player (1 = right, 3 = left).
-    pub fn side_hand_x(&self, seat: u8) -> f32 {
+    /// Pond origin (local top-left) and axes for each relative seat.
+    pub fn frame(&self, seat: u8) -> Frame {
         let cb = self.center_box;
-        if seat == 1 { cb.right() + self.gap * 1.5 + self.disc.x * 3.0 } else { cb.left() - self.gap * 1.5 - self.disc.x * 3.0 - self.back().y }
+        let g = self.gap;
+        match seat {
+            0 => Frame { origin: pos2(cb.left() + g, cb.bottom() + g * 0.5), ex: vec2(1.0, 0.0), ey: vec2(0.0, 1.0), rot: Rot::R0 },
+            1 => Frame { origin: pos2(cb.right() + g * 0.5, cb.bottom() - g), ex: vec2(0.0, -1.0), ey: vec2(1.0, 0.0), rot: Rot::R270 },
+            2 => Frame { origin: pos2(cb.right() - g, cb.top() - g * 0.5), ex: vec2(-1.0, 0.0), ey: vec2(0.0, -1.0), rot: Rot::R180 },
+            _ => Frame { origin: pos2(cb.left() - g * 0.5, cb.top() + g), ex: vec2(0.0, 1.0), ey: vec2(-1.0, 0.0), rot: Rot::R90 },
+        }
     }
 
-    pub fn side_hand_y0(&self) -> f32 {
-        self.center.y - self.back().x * 13.0 / 2.0
+    /// Local y where an opponent's hand row starts (beyond three rows of pond).
+    pub fn hand_row_y(&self) -> f32 {
+        self.disc.y * 3.0 + self.gap * 1.2
     }
 
-    pub fn side_hand_y1(&self) -> f32 {
-        self.center.y + self.back().x * 13.0 / 2.0
+    /// Local x of the first tile of an opponent's 13-tile hand, centred on the pond.
+    pub fn hand_row_x0(&self) -> f32 {
+        self.disc.x * 3.0 - self.back().x * 13.0 / 2.0
     }
 
     /// Rect of the i-th tile of our hand (`drawn` slot is index == hand_len).
@@ -109,71 +139,49 @@ impl Layout {
         let x = if i >= hand_len { x0 + self.hand.x * (hand_len as f32 + 0.4) } else { x0 + self.hand.x * i as f32 };
         Rect::from_min_size(pos2(x, y), self.hand)
     }
+}
 
-    /// Rect of the n-th discard of a relative seat.
-    pub fn discard_rect(&self, seat: u8, n: usize) -> Rect {
-        let row = (n / 6).min(3);
-        let col = if n >= 18 { n - 12 } else { n % 6 }; // 4th row continues rightwards past 6
-        let (dw, dh) = (self.disc.x, self.disc.y);
-        let cb = self.center_box;
-        let g = self.gap;
-        let min = match seat {
-            0 => pos2(cb.left() + g + dw * col as f32, cb.bottom() + g * 0.5 + dh * row as f32),
-            2 => pos2(cb.right() - g - dw * (col as f32 + 1.0), cb.top() - g * 0.5 - dh * (row as f32 + 1.0)),
-            3 => pos2(cb.left() - g * 0.5 - dw * (row as f32 + 1.0), cb.top() + g + dh * col as f32),
-            _ => pos2(cb.right() + g * 0.5 + dw * row as f32, cb.bottom() - g - dh * (col as f32 + 1.0)),
-        };
-        Rect::from_min_size(min, self.disc)
-    }
+/// One wait for the info panel.
+pub struct WaitInfo {
+    pub kind: u8,
+    pub remaining: u8,
+    pub summary: String,
+}
+
+/// Contents of the top-right information panel, computed by the app.
+#[derive(Default)]
+pub struct Info {
+    pub title: String,
+    pub title_color: Option<Color32>,
+    pub waits: Vec<WaitInfo>,
+    pub lines: Vec<(String, Color32)>,
 }
 
 pub struct View<'a> {
     pub game: &'a GameState,
-    /// Selected range of hand indices `[lo, hi)`; a single index is the cursor.
     pub sel: (usize, usize),
-    /// The drawn tile is selected instead of the range.
     pub sel_drawn: bool,
-    /// Key names shown over the left and right halves of a wide selection.
     pub split_labels: (&'a str, &'a str),
     pub riichi_mode: bool,
     pub legal: &'a [Tile],
     pub timer_fraction: Option<f32>,
+    /// Per hand slot (index == hand_len for the drawn tile): discarding it leaves a furiten tenpai.
+    pub furiten_warn: &'a [bool],
+    pub furiten_now: bool,
+    pub info: &'a Info,
 }
 
 pub fn table(p: &Painter, lay: &Layout, v: &View) {
     let g = v.game;
     p.rect_filled(lay.rect, 0.0, FELT);
-
-    // discards
-    for seat in 0..4u8 {
-        let claimed = match &g.pending {
-            Some(pd) => match pd.kind {
-                PendingKind::Claim { tile, from } if from == seat => Some(tile),
-                _ => None,
-            },
-            None => None,
-        };
-        for (n, d) in g.players[seat as usize].discards.iter().enumerate() {
-            let r = lay.discard_rect(seat, n);
-            let outline = if d.riichi {
-                Some(RED)
-            } else if Some(d.tile) == claimed && n + 1 == g.players[seat as usize].discards.len() {
-                Some(CLAIM)
-            } else {
-                None
-            };
-            tile(p, r, Some(d.tile), lay.style, TileOpts { outline, dim: d.called });
-            if d.tsumogiri {
-                p.circle_filled(pos2(r.left() + 4.0, r.bottom() - 4.0), 2.0, TEXT_DIM);
-            }
-        }
-    }
-
+    ponds(p, lay, g);
     center_box(p, lay, g);
+    opponent_hands(p, lay, g);
+    melds_all(p, lay, g);
     seats(p, lay, g);
     our_hand(p, lay, v);
-    melds_all(p, lay, g);
-    opponent_hands(p, lay, g);
+    furiten_badge(p, lay, v);
+    info_panel(p, lay, v.info);
 
     if let Some(f) = v.timer_fraction {
         let bar = Rect::from_min_size(
@@ -184,10 +192,57 @@ pub fn table(p: &Painter, lay: &Layout, v: &View) {
     }
 }
 
+fn ponds(p: &Painter, lay: &Layout, g: &GameState) {
+    let (dw, dh) = (lay.disc.x, lay.disc.y);
+    for seat in 0..4u8 {
+        let fr = lay.frame(seat);
+        let claimed = match &g.pending {
+            Some(pd) => match pd.kind {
+                PendingKind::Claim { tile, from } if from == seat => Some(tile),
+                _ => None,
+            },
+            None => None,
+        };
+        let discards = &g.players[seat as usize].discards;
+        let mut x = 0.0f32;
+        let mut row = 0usize;
+        let mut in_row = 0usize;
+        for (n, d) in discards.iter().enumerate() {
+            if in_row == 6 && row < 2 {
+                row += 1;
+                in_row = 0;
+                x = 0.0;
+            }
+            let last = n + 1 == discards.len();
+            let outline = if Some(d.tile) == claimed && last {
+                Some(CLAIM)
+            } else if g.last_discard == Some((seat, n)) {
+                Some(TEXT_DIM)
+            } else {
+                None
+            };
+            let (local, rot) = if d.riichi {
+                (Rect::from_min_size(pos2(x, row as f32 * dh + (dh - dw)), vec2(dh, dw)), fr.sideways())
+            } else {
+                (Rect::from_min_size(pos2(x, row as f32 * dh), vec2(dw, dh)), fr.rot)
+            };
+            let r = fr.rect(local);
+            tile(p, r, Some(d.tile), lay.style, TileOpts { outline, dim: d.called, rot });
+            if d.tsumogiri {
+                // small dot at the player's bottom-left corner of the tile
+                let c = fr.point(local.min.x + 4.0, local.max.y - 4.0);
+                p.circle_filled(c, 2.0, TEXT_DIM);
+            }
+            x += local.width() + 1.0;
+            in_row += 1;
+        }
+    }
+}
+
 fn center_box(p: &Painter, lay: &Layout, g: &GameState) {
     let cb = lay.center_box;
     p.rect(cb, CornerRadius::same(6), FELT_DARK, Stroke::new(1.0, Color32::from_black_alpha(80)), StrokeKind::Inside);
-    let fs = (lay.disc.y * 0.42).max(11.0);
+    let fs = (lay.disc.y * 0.40).max(11.0);
     if g.phase == Phase::Lobby || g.phase == Phase::Queued {
         return;
     }
@@ -196,23 +251,37 @@ fn center_box(p: &Painter, lay: &Layout, g: &GameState) {
     p.text(pos2(cb.center().x, at(0.24)), Align2::CENTER_CENTER, title, FontId::proportional(fs), TEXT);
     let sub = format!("残 {}   供託 {}", g.wall_remaining.max(0), g.riichi_sticks);
     p.text(pos2(cb.center().x, at(0.36)), Align2::CENTER_CENTER, sub, FontId::proportional(fs * 0.85), TEXT_DIM);
-    // dora indicators
-    let dw = lay.small.x;
-    let n = 5usize;
-    let x0 = cb.center().x - dw * n as f32 / 2.0;
-    let y = at(0.70) - lay.small.y / 2.0;
+
+    // dead wall: seven stacks, indicators revealed on stacks 3..7
+    let s = lay.small * 0.9;
+    let n = 7usize;
+    let x0 = cb.center().x - s.x * n as f32 / 2.0;
+    let y = at(0.70) - s.y / 2.0;
     for i in 0..n {
-        let r = Rect::from_min_size(pos2(x0 + dw * i as f32, y), lay.small);
-        tile(p, r, g.dora_indicators.get(i).copied(), lay.style, TileOpts::default());
+        let base = Rect::from_min_size(pos2(x0 + s.x * i as f32, y + 4.0), s);
+        tile(p, base, None, lay.style, TileOpts::default());
+        let top = Rect::from_min_size(pos2(x0 + s.x * i as f32, y - 2.0), s);
+        let face = if i >= 2 { g.dora_indicators.get(i - 2).copied() } else { None };
+        tile(p, top, face, lay.style, TileOpts::default());
     }
-    // scores at the four edges
+
+    // scores with difference from us
+    let ours = g.players[0].score;
+    let mut order: Vec<(usize, i32)> = (0..g.player_count).map(|i| (i, g.players[i].score)).collect();
+    order.sort_by(|a, b| b.1.cmp(&a.1));
     for seat in 0..4u8 {
         if seat as usize >= g.player_count {
             continue;
         }
         let pl = &g.players[seat as usize];
         let wind = wind_glyph(g.seat_wind(seat));
-        let s = format!("{wind} {}", pl.score);
+        let extra = if seat == 0 {
+            let rank = order.iter().position(|(i, _)| *i == 0).unwrap_or(0) + 1;
+            format!("{rank}位")
+        } else {
+            format!("{:+}", pl.score - ours)
+        };
+        let s = format!("{wind} {}  {extra}", pl.score);
         let col = if pl.riichi { CURSOR } else { TEXT };
         let (pos, align) = match seat {
             0 => (pos2(cb.center().x, at(0.91)), Align2::CENTER_CENTER),
@@ -220,12 +289,12 @@ fn center_box(p: &Painter, lay: &Layout, g: &GameState) {
             2 => (pos2(cb.center().x, at(0.09)), Align2::CENTER_CENTER),
             _ => (pos2(cb.left() + fs * 0.4, at(0.50)), Align2::LEFT_CENTER),
         };
-        p.text(pos, align, s, FontId::proportional(fs * 0.9), col);
+        p.text(pos, align, s, FontId::proportional(fs * 0.85), col);
     }
 }
 
 fn seats(p: &Painter, lay: &Layout, g: &GameState) {
-    let fs = (lay.disc.y * 0.42).max(11.0);
+    let fs = (lay.disc.y * 0.40).max(11.0);
     for seat in 0..4u8 {
         if seat as usize >= g.player_count {
             continue;
@@ -235,19 +304,37 @@ fn seats(p: &Painter, lay: &Layout, g: &GameState) {
         if pl.dan > 0 || pl.rate > 0.0 {
             label = format!("{label}  {}  R{:.0}", names::dan(pl.dan), pl.rate);
         }
+        if g.seat_wind(seat) == 0 && g.phase != Phase::Lobby {
+            label = format!("親  {label}");
+        }
         if !pl.connected {
             label.push_str("  (切断)");
         }
         if pl.riichi {
             label.push_str("  立直");
         }
+        let fr = lay.frame(seat);
+        let bh = lay.back();
+        let hand_end_local = pos2(lay.hand_row_x0() + bh.x * 14.5, lay.hand_row_y() + bh.y);
         let (pos, align) = match seat {
             0 => (pos2(lay.hand_tile_rect(0, g.hand.len()).left(), lay.rect.bottom() - lay.gap * 1.6), Align2::LEFT_CENTER),
-            1 => (pos2(lay.side_hand_x(1) + lay.back().y, lay.side_hand_y0() - lay.back().x * 1.5 - lay.gap), Align2::RIGHT_CENTER),
-            2 => (pos2(lay.top_hand_x1() + lay.gap, lay.top_hand_y() + lay.small.y * 0.42), Align2::LEFT_CENTER),
-            _ => (pos2(lay.side_hand_x(3), lay.side_hand_y1() + lay.back().x * 1.5 + lay.gap), Align2::LEFT_CENTER),
+            1 => {
+                let q = fr.point(lay.hand_row_x0() - bh.x * 0.5, lay.hand_row_y());
+                (pos2(lay.rect.right() - lay.gap, q.y + lay.gap), Align2::RIGHT_TOP)
+            }
+            2 => {
+                let q = fr.point(hand_end_local.x, hand_end_local.y);
+                (pos2(q.x - lay.gap, q.y + bh.y * 0.5), Align2::RIGHT_CENTER)
+            }
+            _ => {
+                let q = fr.point(lay.hand_row_x0() - bh.x * 0.5, lay.hand_row_y());
+                (pos2(lay.rect.left() + lay.gap, q.y - lay.gap), Align2::LEFT_BOTTOM)
+            }
         };
-        p.text(pos, align, label, FontId::proportional(fs), TEXT);
+        let turn = g.turn == Some(seat) && g.phase == Phase::Playing;
+        let col = if turn { CURSOR } else { TEXT };
+        let label = if turn { format!("▶ {label}") } else { label };
+        p.text(pos, align, label, FontId::proportional(fs), col);
     }
 }
 
@@ -257,7 +344,6 @@ fn our_hand(p: &Painter, lay: &Layout, v: &View) {
     let (lo, hi) = v.sel;
     let active = g.is_our_turn();
     let group = active && !v.sel_drawn && hi - lo > 1;
-    // a multi-tile selection gets a translucent band behind the group, split at the j/k midpoint
     if group && lo < n {
         let a = lay.hand_tile_rect(lo, n);
         let b = lay.hand_tile_rect((hi - 1).min(n - 1), n);
@@ -265,9 +351,7 @@ fn our_hand(p: &Painter, lay: &Layout, v: &View) {
         p.rect(band, CornerRadius::same(6), Color32::from_rgba_unmultiplied(0xff, 0xd7, 0x3a, 60), Stroke::new(1.5, CURSOR), StrokeKind::Outside);
         let mid = super::split_point(lo, hi);
         let m = lay.hand_tile_rect(mid, n);
-        let x = m.left() - (lay.hand.x - m.width()) / 2.0; // centre of the gap before tile `mid`
-        let x = if mid >= n { b.right() + 1.5 } else { x - 0.0 };
-        // dashed divider from above the band to below it
+        let x = if mid >= n { b.right() + 1.5 } else { m.left() - (lay.hand.x - m.width()) / 2.0 };
         let top = band.top() - lay.gap * 0.9;
         let bottom = band.bottom() + lay.gap * 0.3;
         let mut y = top;
@@ -275,92 +359,100 @@ fn our_hand(p: &Painter, lay: &Layout, v: &View) {
             p.line_segment([pos2(x, y), pos2(x, (y + 5.0).min(bottom))], Stroke::new(2.0, CURSOR));
             y += 9.0;
         }
-        // key labels over each half
         let fs = (lay.hand.y * 0.26).max(12.0);
-        let left_c = (a.left() + m.left()) / 2.0;
-        let right_c = (m.left() + b.right()) / 2.0;
         let ly = band.top() - fs * 0.75;
-        p.text(pos2(left_c, ly), Align2::CENTER_CENTER, v.split_labels.0, FontId::monospace(fs), CURSOR);
-        p.text(pos2(right_c, ly), Align2::CENTER_CENTER, v.split_labels.1, FontId::monospace(fs), CURSOR);
+        p.text(pos2((a.left() + m.left()) / 2.0, ly), Align2::CENTER_CENTER, v.split_labels.0, FontId::monospace(fs), CURSOR);
+        p.text(pos2((m.left() + b.right()) / 2.0, ly), Align2::CENTER_CENTER, v.split_labels.1, FontId::monospace(fs), CURSOR);
         p.text(pos2(x, top - fs * 0.5), Align2::CENTER_CENTER, "▼", FontId::proportional(fs * 0.8), CURSOR);
     }
-    for (i, t) in g.hand.iter().enumerate() {
+    let dora: Vec<u8> = g.dora_indicators.iter().map(|t| next_kind(t.kind())).collect();
+    let draw_one = |i: usize, t: Tile, selected: bool, raise: f32| {
         let mut r = lay.hand_tile_rect(i, n);
-        let in_sel = active && !v.sel_drawn && i >= lo && i < hi;
-        let single = in_sel && !group;
         let legal = v.riichi_mode && v.legal.iter().any(|l| l.kind() == t.kind());
-        if in_sel {
-            r = r.translate(vec2(0.0, -lay.gap * if single { 0.8 } else { 0.4 }));
-        }
-        let outline = if single { Some(CURSOR) } else if legal { Some(LEGAL) } else { None };
-        tile(p, r, Some(*t), lay.style, TileOpts { outline, dim: v.riichi_mode && !legal });
-    }
-    if let Some(d) = g.drawn {
-        let mut r = lay.hand_tile_rect(n, n);
-        let selected = v.sel_drawn && active;
-        let legal = v.riichi_mode && v.legal.iter().any(|l| l.kind() == d.kind());
-        if selected {
-            r = r.translate(vec2(0.0, -lay.gap * 0.8));
+        if raise > 0.0 {
+            r = r.translate(vec2(0.0, -lay.gap * raise));
         }
         let outline = if selected { Some(CURSOR) } else if legal { Some(LEGAL) } else { None };
-        tile(p, r, Some(d), lay.style, TileOpts { outline, dim: v.riichi_mode && !legal });
+        tile(p, r, Some(t), lay.style, TileOpts { outline, dim: v.riichi_mode && !legal, rot: Rot::R0 });
+        if dora.contains(&t.kind()) {
+            p.circle_filled(pos2(r.left() + 6.0, r.top() + 6.0), 3.5, CURSOR);
+        }
+        if active && v.furiten_warn.get(i).copied().unwrap_or(false) {
+            let badge = Rect::from_center_size(pos2(r.center().x, r.top() - lay.gap * 1.5), vec2(lay.hand.x * 0.9, lay.hand.y * 0.26));
+            p.rect(badge, CornerRadius::same(4), RED, Stroke::NONE, StrokeKind::Inside);
+            p.text(badge.center(), Align2::CENTER_CENTER, "振聴", FontId::proportional(badge.height() * 0.75), TEXT);
+        }
+    };
+    for (i, t) in g.hand.iter().enumerate() {
+        let in_sel = active && !v.sel_drawn && i >= lo && i < hi;
+        let single = in_sel && !group;
+        draw_one(i, *t, single, if single { 0.8 } else if in_sel { 0.4 } else { 0.0 });
+    }
+    if let Some(d) = g.drawn {
+        let selected = v.sel_drawn && active;
+        draw_one(n, d, selected, if selected { 0.8 } else { 0.0 });
     }
 }
 
-fn meld_tiles(p: &Painter, origin: Pos2, size: Vec2, m: &Meld, style: TileStyle) -> f32 {
-    // draws the meld starting at origin (top-left), returns the width used
-    let mut x = origin.x;
+pub fn next_kind(k: u8) -> u8 {
+    match k {
+        0..=26 => (k / 9) * 9 + (k % 9 + 1) % 9,
+        27..=30 => 27 + (k - 27 + 1) % 4,
+        _ => 31 + (k - 31 + 1) % 3,
+    }
+}
+
+fn furiten_badge(p: &Painter, lay: &Layout, v: &View) {
+    if !v.furiten_now || v.game.phase != Phase::Playing {
+        return;
+    }
+    let r0 = lay.hand_tile_rect(0, v.game.hand.len());
+    let badge = Rect::from_min_size(pos2(r0.left() - lay.hand.x * 1.9, r0.center().y - lay.hand.y * 0.22), vec2(lay.hand.x * 1.6, lay.hand.y * 0.44));
+    p.rect(badge, CornerRadius::same(6), RED, Stroke::new(2.0, TEXT), StrokeKind::Inside);
+    p.text(badge.center(), Align2::CENTER_CENTER, "振聴", FontId::proportional(badge.height() * 0.62), TEXT);
+}
+
+/// Draw a meld in a frame at local (x, y); returns the local width used.
+fn meld_tiles(p: &Painter, fr: &Frame, x: f32, y: f32, size: Vec2, m: &Meld, style: TileStyle) -> f32 {
+    let mut cx = x;
     let tiles: Vec<(Option<Tile>, bool)> = match m.kind {
         MeldKind::Ankan => vec![(None, false), (Some(m.tiles[1]), false), (Some(m.tiles[2]), false), (None, false)],
         _ => m.tiles.iter().map(|t| (Some(*t), Some(*t) == m.called)).collect(),
     };
-    let sideways_h = size.x;
     for (t, called) in tiles {
-        let r = if called {
-            // rotated tile shown as a shorter, wider box
-            Rect::from_min_size(pos2(x, origin.y + size.y - sideways_h), vec2(size.y, sideways_h))
+        let local = if called {
+            Rect::from_min_size(pos2(cx, y + size.y - size.x), vec2(size.y, size.x))
         } else {
-            Rect::from_min_size(pos2(x, origin.y), size)
+            Rect::from_min_size(pos2(cx, y), size)
         };
-        tile(p, r, t, style, TileOpts { outline: called.then_some(CLAIM), dim: false });
-        x += r.width() + 1.0;
+        let rot = if called { fr.sideways() } else { fr.rot };
+        tile(p, fr.rect(local), t, style, TileOpts { outline: None, dim: false, rot });
+        cx += local.width() + 1.0;
     }
-    x - origin.x
+    cx - x
 }
 
 fn melds_all(p: &Painter, lay: &Layout, g: &GameState) {
     let size = lay.small;
-    // ours: right of hand, aligned to the bottom of the hand row
+    // ours: right of the hand, bottom-aligned with it
     let hand_r = lay.hand_tile_rect(g.hand.len(), g.hand.len());
-    let mut x = hand_r.right() + lay.gap * 1.5;
-    let y = hand_r.bottom() - size.y;
+    let fr0 = Frame { origin: pos2(hand_r.right() + lay.gap * 1.5, hand_r.bottom() - size.y), ex: vec2(1.0, 0.0), ey: vec2(0.0, 1.0), rot: Rot::R0 };
+    let mut x = 0.0;
     for m in g.players[0].melds.iter().rev() {
-        let w = meld_tiles(p, pos2(x, y), size, m, lay.style);
-        x += w + lay.gap * 0.6;
+        x += meld_tiles(p, &fr0, x, 0.0, size, m, lay.style) + lay.gap * 0.6;
     }
-    // opponents: toimen's to the left of their hand row, side players' below/above their columns
+    // opponents: to the right (their right) of their hand row
     for seat in 1..4u8 {
         let pl = &g.players[seat as usize];
         if pl.melds.is_empty() {
             continue;
         }
-        let (mut x, y) = match seat {
-            2 => (lay.center.x - lay.back().x * 13.0 / 2.0 - lay.back().x * 2.0 - lay.gap, lay.top_hand_y()),
-            1 => (lay.side_hand_x(1) - size.y * 0.5, lay.side_hand_y1() + lay.gap * 1.5),
-            _ => (lay.side_hand_x(3) - size.y * 0.5, lay.side_hand_y0() - lay.back().x * 1.5 - lay.gap * 1.5 - size.y),
-        };
-        if seat == 2 {
-            // grow leftwards
-            for m in &pl.melds {
-                let w = size.x * m.tiles.len() as f32 + size.y * 0.3;
-                x -= w + lay.gap * 0.6;
-                meld_tiles(p, pos2(x, y), size, m, lay.style);
-            }
-        } else {
-            for m in &pl.melds {
-                let w = meld_tiles(p, pos2(x, y), size, m, lay.style);
-                x += w + lay.gap * 0.6;
-            }
+        let fr = lay.frame(seat);
+        let bh = lay.back();
+        let mut x = lay.hand_row_x0() + bh.x * 14.6;
+        let y = lay.hand_row_y() + bh.y - size.y;
+        for m in &pl.melds {
+            x += meld_tiles(p, &fr, x, y, size, m, lay.style) + lay.gap * 0.6;
         }
     }
 }
@@ -371,51 +463,78 @@ fn opponent_hands(p: &Painter, lay: &Layout, g: &GameState) {
         if seat as usize >= g.player_count {
             continue;
         }
+        let fr = lay.frame(seat);
         let n = g.players[seat as usize].concealed.min(14);
-        match seat {
-            2 => {
-                let x0 = lay.center.x - s.x * 13.0 / 2.0;
-                let y = lay.top_hand_y();
-                for i in 0..n {
-                    // toimen's tiles run right-to-left from their point of view; the 14th sits apart on our left
-                    let x = if i == 13 { x0 - s.x * 1.4 } else { x0 + s.x * (12 - i) as f32 };
-                    tile(p, Rect::from_min_size(pos2(x, y), s), None, lay.style, TileOpts::default());
-                }
-            }
-            1 => {
-                let x = lay.side_hand_x(1);
-                let y0 = lay.side_hand_y0();
-                for i in 0..n {
-                    let y = if i == 13 { y0 - s.x * 1.4 } else { y0 + s.x * (12 - i) as f32 };
-                    tile(p, Rect::from_min_size(pos2(x, y), vec2(s.y, s.x)), None, lay.style, TileOpts::default());
-                }
-            }
-            _ => {
-                let x = lay.side_hand_x(3);
-                let y0 = lay.side_hand_y0();
-                for i in 0..n {
-                    let y = if i == 13 { y0 + s.x * 13.4 } else { y0 + s.x * i as f32 };
-                    tile(p, Rect::from_min_size(pos2(x, y), vec2(s.y, s.x)), None, lay.style, TileOpts::default());
-                }
-            }
+        let x0 = lay.hand_row_x0();
+        let y = lay.hand_row_y();
+        for i in 0..n {
+            let x = if i == 13 { x0 + s.x * 13.4 } else { x0 + s.x * i as f32 };
+            let local = Rect::from_min_size(pos2(x, y), s);
+            tile(p, fr.rect(local), None, lay.style, TileOpts { rot: fr.rot, ..Default::default() });
         }
     }
 }
 
-/// Round result overlay. Returns nothing; caller decides when to dismiss.
+fn info_panel(p: &Painter, lay: &Layout, info: &Info) {
+    if info.title.is_empty() && info.lines.is_empty() {
+        return;
+    }
+    let fs = 15.0;
+    let w = lay.panel_width;
+    let n_lines = info.lines.len() as f32 + if info.waits.is_empty() { 0.0 } else { 1.0 };
+    let h = fs * 2.2 + n_lines * fs * 1.45 + if info.waits.is_empty() { 0.0 } else { lay.small.y + fs * 1.6 } + fs;
+    let r = Rect::from_min_size(pos2(lay.rect.right() - w - lay.gap, lay.rect.top() + lay.gap), vec2(w, h));
+    p.rect(r, CornerRadius::same(8), PANEL, Stroke::new(1.0, Color32::from_white_alpha(30)), StrokeKind::Inside);
+    let x = r.left() + fs;
+    let mut y = r.top() + fs * 1.2;
+    p.text(pos2(x, y), Align2::LEFT_CENTER, &info.title, FontId::proportional(fs * 1.15), info.title_color.unwrap_or(CURSOR));
+    y += fs * 1.7;
+    if !info.waits.is_empty() {
+        let mut wx = x;
+        let sz = lay.small;
+        for wi in &info.waits {
+            let t = Tile(wi.kind * 4 + 1);
+            tile(p, Rect::from_min_size(pos2(wx, y - sz.y * 0.1), sz), Some(t), lay.style, TileOpts::default());
+            p.text(pos2(wx + sz.x / 2.0, y + sz.y + fs * 0.6), Align2::CENTER_CENTER, format!("{}枚", wi.remaining), FontId::proportional(fs * 0.85), TEXT_DIM);
+            wx += sz.x + 8.0;
+        }
+        y += sz.y + fs * 1.6;
+        for wi in &info.waits {
+            if !wi.summary.is_empty() {
+                p.text(pos2(x, y), Align2::LEFT_CENTER, format!("{}  {}", crate::tile::short_of_kind(wi.kind, false), wi.summary), FontId::monospace(fs * 0.9), TEXT);
+                y += fs * 1.45;
+            }
+        }
+    }
+    for (line, col) in &info.lines {
+        p.text(pos2(x, y), Align2::LEFT_CENTER, line, FontId::monospace(fs * 0.9), *col);
+        y += fs * 1.45;
+    }
+}
+
+/// Round result overlay.
 pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
     let Some(res) = &g.last_result else { return };
+    let fs = 18.0;
+    let players = g.player_count as f32;
+    // size the box to its content
+    let body = match res {
+        RoundResult::Agari(a) => fs * 1.3 * 1.4 + lay.small.y * 0.8 + fs + fs * 0.95 * 1.4 + fs * 1.4 + if a.dora.is_empty() && a.ura.is_empty() { 0.0 } else { fs * 0.9 * 1.4 } + fs * 0.4 + players * fs * 1.4,
+        RoundResult::Ryuukyoku(rk) => {
+            let tenpai = rk.hands.iter().filter(|h| h.is_some()).count() as f32;
+            fs * 1.3 * 1.4 + players * fs * 1.4 + tenpai * (lay.small.y + fs * 0.3)
+        }
+    };
+    let fin = if g.final_scores.is_some() { fs * 0.5 + fs * 1.2 * 1.4 + players * fs * 1.4 + fs * 0.3 + fs * 0.85 * 1.4 } else { 0.0 };
     let w = (lay.rect.width() * 0.7).min(760.0);
-    let h = (lay.rect.height() * 0.6).min(520.0);
+    let h = (body + fin + fs * 4.2).min(lay.rect.height() * 0.9);
     let r = Rect::from_center_size(lay.rect.center(), vec2(w, h));
     p.rect(r, CornerRadius::same(10), Color32::from_rgba_unmultiplied(12, 30, 20, 235), Stroke::new(1.5, CURSOR), StrokeKind::Inside);
-    let fs = 18.0;
     let mut y = r.top() + fs * 1.4;
     let line = |p: &Painter, y: &mut f32, s: String, col: Color32, size: f32| {
         p.text(pos2(r.left() + fs, *y), Align2::LEFT_CENTER, s, FontId::proportional(size), col);
         *y += size * 1.4;
     };
-    // score rows: name | score | delta | note, in columns
     let score_row = |p: &Painter, y: &mut f32, name: String, score: i32, delta: i32, note: &str| {
         let col = if delta > 0 { LEGAL } else if delta < 0 { CLAIM } else { TEXT };
         let x = r.left() + fs;
@@ -429,16 +548,12 @@ pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
         let n = &g.players[seat as usize].name;
         if n.is_empty() { format!("seat{seat}") } else { n.clone() }
     };
+    let fr0 = Frame { origin: pos2(0.0, 0.0), ex: vec2(1.0, 0.0), ey: vec2(0.0, 1.0), rot: Rot::R0 };
     match res {
         RoundResult::Agari(a) => {
             let kind = if a.who == a.from_who { "ツモ" } else { "ロン" };
-            let title = if a.who == a.from_who {
-                format!("{} {kind}", name(a.who))
-            } else {
-                format!("{} {kind} ← {}", name(a.who), name(a.from_who))
-            };
+            let title = if a.who == a.from_who { format!("{} {kind}", name(a.who)) } else { format!("{} {kind} ← {}", name(a.who), name(a.from_who)) };
             line(p, &mut y, title, CURSOR, fs * 1.3);
-            // hand
             let size = lay.small;
             let mut x = r.left() + fs;
             for t in &a.hand {
@@ -447,7 +562,7 @@ pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
             }
             for m in a.melds.iter().map(|m| crate::meld::decode(*m)) {
                 x += lay.gap;
-                x += meld_tiles(p, pos2(x, y - size.y / 2.0), size, &m, lay.style);
+                x += meld_tiles(p, &fr0, x, y - size.y / 2.0, size, &m, lay.style);
             }
             if let Some(m) = a.machi {
                 x += lay.gap;
@@ -464,8 +579,7 @@ pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
             line(p, &mut y, yaku_line, TEXT, fs * 0.95);
             let han: u32 = a.yaku.iter().map(|(_, h)| h).sum();
             let (fu, pts, lim) = a.ten;
-            let lim_s = names::limit(lim);
-            line(p, &mut y, format!("{fu}符 {han}翻  {lim_s}  {pts}点"), TEXT, fs);
+            line(p, &mut y, format!("{fu}符 {han}翻  {}  {pts}点", names::limit(lim)), TEXT, fs);
             if !a.dora.is_empty() || !a.ura.is_empty() {
                 let d: Vec<String> = a.dora.iter().map(|t| t.short()).collect();
                 let u: Vec<String> = a.ura.iter().map(|t| t.short()).collect();
@@ -493,7 +607,7 @@ pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
                 if let Some(hand) = &rk.hands[seat as usize] {
                     let mut x = r.left() + fs * 2.0;
                     for t in hand {
-                        tile(p, Rect::from_min_size(pos2(x, y - size.y / 2.0), size), Some(*t), lay.style, TileOpts::default());
+                        tile(p, Rect::from_min_size(pos2(x, y - fs * 0.5), size), Some(*t), lay.style, TileOpts::default());
                         x += size.x + 1.0;
                     }
                     y += size.y + fs * 0.3;
@@ -513,11 +627,15 @@ pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
             p.text(pos2(x + fs * 19.0, y), Align2::RIGHT_CENTER, format!("{uma:+.1}"), FontId::monospace(fs), if *uma >= 0.0 { LEGAL } else { CLAIM });
             y += fs * 1.4;
         }
+        if let Some(url) = g.log_url() {
+            y += fs * 0.3;
+            line(p, &mut y, format!("牌譜: {url}"), TEXT_DIM, fs * 0.85);
+        }
     }
     p.text(
         pos2(r.center().x, r.bottom() - fs),
         Align2::CENTER_CENTER,
-        if g.phase == Phase::GameOver { "Enter: ロビーへ" } else { "Enter: 次局へ" },
+        if g.phase == Phase::GameOver { "Enter: ロビーへ   y: 牌譜URLをコピー" } else { "Enter: 次局へ" },
         FontId::proportional(fs * 0.9),
         TEXT_DIM,
     );

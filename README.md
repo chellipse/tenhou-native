@@ -39,6 +39,26 @@ holds several tiles discards the tile you just drew.
 | `p` `c` `K` | pon / chi / kan directly |
 | `h` `l` `j` `k` + `Enter`, or `1`-`9` | pick an entry in a menu |
 | `v` `F2` | switch tile artwork between traditional faces and numerals (`--tiles` sets the default) |
+| `F5` `F6` `F7` | toggle auto-pass on calls / auto-tsumogiri after riichi / auto-win |
+| `y` | copy the game log URL (shown on the final result screen) |
+| `C-r` | reconnect; rejoins the running game when there is one |
+
+## What the table shows
+
+- **Info panel** (top right): shanten count; when tenpai, each wait as a tile with the number of
+  copies still unseen and the yaku and value it would give on ron and tsumo; when the hand is
+  complete, the full scoring breakdown: hand form, every yaku with its han, every fu source, the
+  wait shape, the base-point arithmetic and the payment split. Scoring is computed locally in
+  `src/score.rs` so you can check it against the server's result at the end of the round.
+- **Furiten**: a red 振聴 badge above any tile whose discard would leave you tenpai but furiten
+  (waiting on a tile in your own pond, or after passing a ron), and a large badge beside the
+  hand while you are tenpai and furiten.
+- **Dead wall** with the revealed dora indicators, dora tiles in your hand marked with a dot.
+- Dealer marker (親), whose turn it is (▶), each player's score difference from you, your placement,
+  riichi tiles lying sideways, called tiles turned in melds, the latest discard outlined.
+
+Reconnection is automatic after a dropped socket mid-game: the client logs in again with the
+game id and the server replays the table state.
 | `n` `Esc` | pass on a call |
 | `9` | kyuushu kyuuhai |
 | `U` | nuki (3-player north) |
@@ -55,6 +75,7 @@ All bindings live in `src/keys.rs`.
 - `src/protocol.rs` message parsing and encoding, see `docs/tenhou-protocol.md`
 - `src/net.rs` WebSocket thread with keepalive, plus a log replayer
 - `src/game.rs` table state from server messages, call/riichi helpers
-- `src/hand.rs` completeness and wait computation
+- `src/hand.rs` completeness, waits and shanten
+- `src/score.rs` yaku detection, fu and points with a full breakdown (Tenhou rules)
 - `src/ui/` egui app and table painting
 - `tools/tenhou_probe.py` dependency-free protocol probe that can also record fixtures
