@@ -47,7 +47,7 @@ pub const PRESETS: &[Preset] = &[
 pub enum Mode {
     Normal,
     RiichiSelect,
-    Menu { title: String, options: Vec<(String, ClientMsg)> },
+    Menu { title: String, options: Vec<(String, ClientMsg)>, cursor: usize },
 }
 
 pub struct App {
@@ -240,15 +240,26 @@ impl App {
     }
 
     fn dispatch(&mut self, a: Action, ctx: &egui::Context) {
-        // menus first
-        if let Mode::Menu { options, .. } = &self.mode {
+        // menus first: digits pick directly, h/l/j/k move, Enter confirms
+        if let Mode::Menu { options, cursor, .. } = &mut self.mode {
+            let n = options.len();
             match a {
-                Action::Choice(n) => {
-                    if let Some((_, msg)) = options.get(n as usize - 1) {
+                Action::Choice(i) => {
+                    if let Some((_, msg)) = options.get(i as usize - 1) {
                         let msg = msg.clone();
                         self.act(msg);
                     }
                 }
+                Action::Confirm => {
+                    if let Some((_, msg)) = options.get(*cursor) {
+                        let msg = msg.clone();
+                        self.act(msg);
+                    }
+                }
+                Action::Left | Action::SplitLeft => *cursor = cursor.saturating_sub(1),
+                Action::Right | Action::SplitRight => *cursor = (*cursor + 1).min(n.saturating_sub(1)),
+                Action::First => *cursor = 0,
+                Action::Last => *cursor = n.saturating_sub(1),
                 Action::Cancel => self.mode = Mode::Normal,
                 _ => {}
             }
@@ -449,26 +460,55 @@ impl App {
         }
     }
 
+    fn pon_menu(&self, tile: Tile) -> Vec<(String, ClientMsg)> {
+        self.game
+            .pon_options(tile)
+            .into_iter()
+            .map(|(a, b)| (format!("ポン {} {}", a.short(), b.short()), ClientMsg::Pon { hai0: a, hai1: b }))
+            .collect()
+    }
+
+    fn chi_menu(&self, tile: Tile) -> Vec<(String, ClientMsg)> {
+        self.game
+            .chi_options(tile)
+            .into_iter()
+            .map(|(a, b)| (format!("チー {} {}", a.short(), b.short()), ClientMsg::Chi { hai0: a, hai1: b }))
+            .collect()
+    }
+
+    /// Everything we could do with the offered tile, best first: ron, kan, pon, chi.
+    fn claim_menu(&self, tile: Tile, offers: u8) -> Vec<(String, ClientMsg)> {
+        let mut v = Vec::new();
+        if offers & offer::RON != 0 {
+            v.push(("ロン".to_string(), ClientMsg::Ron));
+        }
+        if offers & offer::KAN != 0 {
+            v.push((format!("カン {}", tile.short()), ClientMsg::Daiminkan));
+        }
+        if offers & offer::PON != 0 {
+            v.extend(self.pon_menu(tile));
+        }
+        if offers & offer::CHI != 0 {
+            v.extend(self.chi_menu(tile));
+        }
+        v
+    }
+
     fn claim_key(&mut self, a: Action, tile: Tile, offers: u8) {
         match a {
             Action::Pass | Action::Cancel => self.act(ClientMsg::Pass),
+            // Enter accepts: directly when there is one thing to do, otherwise through a menu
+            Action::Confirm => {
+                let options = self.claim_menu(tile, offers);
+                self.offer_menu("鳴く", options);
+            }
             Action::Ron if offers & offer::RON != 0 => self.act(ClientMsg::Ron),
             Action::Pon if offers & offer::PON != 0 => {
-                let options = self
-                    .game
-                    .pon_options(tile)
-                    .into_iter()
-                    .map(|(a, b)| (format!("ポン {} {}", a.short(), b.short()), ClientMsg::Pon { hai0: a, hai1: b }))
-                    .collect();
+                let options = self.pon_menu(tile);
                 self.offer_menu("ポン", options);
             }
             Action::Chi if offers & offer::CHI != 0 => {
-                let options = self
-                    .game
-                    .chi_options(tile)
-                    .into_iter()
-                    .map(|(a, b)| (format!("チー {} {}", a.short(), b.short()), ClientMsg::Chi { hai0: a, hai1: b }))
-                    .collect();
+                let options = self.chi_menu(tile);
                 self.offer_menu("チー", options);
             }
             Action::Kan if offers & offer::KAN != 0 => self.act(ClientMsg::Daiminkan),
@@ -483,7 +523,7 @@ impl App {
                 let msg = options[0].1.clone();
                 self.act(msg);
             }
-            _ => self.mode = Mode::Menu { title: title.to_string(), options },
+            _ => self.mode = Mode::Menu { title: title.to_string(), options, cursor: 0 },
         }
     }
 
@@ -526,10 +566,12 @@ impl App {
             Phase::RoundEnd | Phase::GameOver => parts.push(format!("[{}] 続ける", k(Action::Confirm))),
             Phase::Starting => parts.push("開始待ち…".into()),
             Phase::Playing => {
-                if let Mode::Menu { options, .. } = &self.mode {
-                    for (i, (label, _)) in options.iter().enumerate() {
-                        parts.push(format!("[{}] {label}", i + 1));
+                if let Mode::Menu { options, cursor, .. } = &self.mode {
+                    parts.push(format!("[{}] 選ぶ", k(Action::Left) + "/" + &k(Action::Right)));
+                    if let Some((label, _)) = options.get(*cursor) {
+                        parts.push(format!("[{}] {label}", k(Action::Confirm)));
                     }
+                    parts.push(format!("[1-{}] 直接", options.len()));
                     parts.push(format!("[{}] 戻る", k(Action::Cancel)));
                 } else if let Some(p) = &self.game.pending {
                     let o = p.offers;
@@ -567,7 +609,16 @@ impl App {
                                 parts.push(format!("[{}] 北抜き", k(Action::Nuki)));
                             }
                         }
-                        PendingKind::Claim { .. } => {
+                        PendingKind::Claim { tile, .. } => {
+                            let n = self.claim_menu(tile, o).len();
+                            let what = match (n, o & offer::RON != 0, o & offer::KAN != 0, o & offer::PON != 0) {
+                                (1, true, _, _) => "ロン",
+                                (1, _, true, _) => "カン",
+                                (1, _, _, true) => "ポン",
+                                (1, _, _, _) => "チー",
+                                _ => "鳴く…",
+                            };
+                            parts.push(format!("[{}] {what}", k(Action::Confirm)));
                             if o & offer::RON != 0 {
                                 parts.push(format!("[{}] ロン", k(Action::Ron)));
                             }
@@ -733,14 +784,21 @@ impl eframe::App for App {
                             timer_fraction: self.timer_fraction(),
                         };
                         draw::table(ui.painter(), &lay, &view);
-                        if let Mode::Menu { title, options } = &self.mode {
+                        if let Mode::Menu { title, options, cursor } = &self.mode {
                             let p = ui.painter();
                             let h = 30.0 * (options.len() as f32 + 1.5);
-                            let r = Rect::from_center_size(pos2(lay.center.x, lay.rect.bottom() - lay.hand.y * 2.6), vec2(360.0, h));
+                            let r = Rect::from_center_size(pos2(lay.center.x, lay.rect.bottom() - lay.hand.y * 2.6), vec2(380.0, h));
                             p.rect_filled(r, 8.0, Color32::from_rgba_unmultiplied(10, 25, 18, 235));
                             p.text(pos2(r.left() + 16.0, r.top() + 20.0), Align2::LEFT_CENTER, title, FontId::proportional(18.0), draw::CURSOR);
                             for (i, (label, _)) in options.iter().enumerate() {
-                                p.text(pos2(r.left() + 16.0, r.top() + 50.0 + 30.0 * i as f32), Align2::LEFT_CENTER, format!("[{}] {label}", i + 1), FontId::proportional(17.0), draw::TEXT);
+                                let y = r.top() + 50.0 + 30.0 * i as f32;
+                                let hot = i == *cursor;
+                                if hot {
+                                    let row = Rect::from_min_size(pos2(r.left() + 6.0, y - 14.0), vec2(r.width() - 12.0, 28.0));
+                                    p.rect_filled(row, 4.0, Color32::from_rgba_unmultiplied(0xff, 0xd7, 0x3a, 50));
+                                }
+                                let col = if hot { draw::CURSOR } else { draw::TEXT };
+                                p.text(pos2(r.left() + 16.0, y), Align2::LEFT_CENTER, format!("[{}] {label}", i + 1), FontId::proportional(17.0), col);
                             }
                         }
                         if matches!(self.game.phase, Phase::RoundEnd | Phase::GameOver) {

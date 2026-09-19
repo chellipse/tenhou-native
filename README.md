@@ -34,8 +34,10 @@ holds several tiles discards the tile you just drew.
 | `Esc` | reset the selection to the whole hand |
 | `r` | riichi: highlights tiles that keep tenpai, then discard one; `r`/`Esc` cancels |
 | `t` | tsumo |
+| `Enter` | on a call offer: accept it (a menu lists the choices when there is more than one) |
 | `o` | ron |
-| `p` `c` `K` | pon / chi / kan (a numbered menu appears when there is a choice) |
+| `p` `c` `K` | pon / chi / kan directly |
+| `h` `l` `j` `k` + `Enter`, or `1`-`9` | pick an entry in a menu |
 | `v` `F2` | switch tile artwork between traditional faces and numerals (`--tiles` sets the default) |
 | `n` `Esc` | pass on a call |
 | `9` | kyuushu kyuuhai |
