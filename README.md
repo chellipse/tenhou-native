@@ -38,6 +38,13 @@ holds several tiles discards the tile you just drew.
 | `o` | ron |
 | `p` `c` `K` | pon / chi / kan directly |
 | `h` `l` `j` `k` + `Enter`, or `1`-`9` | pick an entry in a menu |
+
+When a call can be made in more than one way, a menu opens showing each option as the meld it
+would build: your tiles upright, the claimed tile turned sideways and outlined, and the shanten
+you would be left with. The tiles the highlighted option takes from your hand are raised and
+outlined while the rest dim, so you can see the combination before committing. Move with `h`/`l`
+(or `j`/`k`), confirm with `Enter`, or press the option's number. A call with only one possible
+shape is sent immediately without a menu.
 | `v` `F2` | switch tile artwork between traditional faces and numerals (`--tiles` sets the default) |
 | `F5` `F6` `F7` | toggle auto-pass on calls / auto-tsumogiri after riichi / auto-win |
 | `y` | copy the game log URL (shown on the final result screen) |

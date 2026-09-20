@@ -6,6 +6,7 @@ pub mod face;
 
 use crate::game::{GameState, PendingKind, Phase};
 use crate::hand;
+use crate::meld::MeldKind;
 use crate::score;
 use crate::tile::counts;
 use face::TileStyle;
@@ -29,6 +30,57 @@ pub struct Options {
     pub verbose: bool,
     pub tile_style: TileStyle,
     pub tilesheet: bool,
+    /// Scripted key presses for headless testing, see `KeyScript`.
+    pub press: Option<String>,
+}
+
+/// Timed synthetic key presses, for driving the UI in tests: "1500:c,2200:2".
+/// Each entry is `delay_ms:key`, where key is an egui key name optionally prefixed
+/// with `S-` (shift) or `C-` (ctrl).
+struct KeyScript {
+    steps: Vec<(Duration, egui::Key, egui::Modifiers)>,
+    start: Instant,
+    next: usize,
+}
+
+impl KeyScript {
+    fn parse(spec: &str) -> KeyScript {
+        let mut steps = Vec::new();
+        for item in spec.split(',') {
+            let Some((ms, key)) = item.trim().split_once(':') else { continue };
+            let Ok(ms) = ms.trim().parse::<u64>() else { continue };
+            let mut key = key.trim();
+            let mut modifiers = egui::Modifiers::NONE;
+            if let Some(rest) = key.strip_prefix("S-") {
+                modifiers.shift = true;
+                key = rest;
+            } else if let Some(rest) = key.strip_prefix("C-") {
+                modifiers.ctrl = true;
+                key = rest;
+            }
+            let name = if key.len() == 1 { key.to_uppercase() } else { key.to_string() };
+            if let Some(k) = egui::Key::from_name(&name) {
+                steps.push((Duration::from_millis(ms), k, modifiers));
+            } else {
+                eprintln!("--press: unknown key {key:?}");
+            }
+        }
+        steps.sort_by_key(|(d, _, _)| *d);
+        KeyScript { steps, start: Instant::now(), next: 0 }
+    }
+
+    /// Push any presses that are now due into this frame's events.
+    fn feed(&mut self, raw: &mut egui::RawInput) {
+        let elapsed = self.start.elapsed();
+        while self.next < self.steps.len() && self.steps[self.next].0 <= elapsed {
+            let (_, key, modifiers) = self.steps[self.next];
+            eprintln!("-- press {key:?}");
+            for pressed in [true, false] {
+                raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+            }
+            self.next += 1;
+        }
+    }
 }
 
 pub struct Preset {
@@ -48,11 +100,20 @@ pub const PRESETS: &[Preset] = &[
     Preset { key: 8, label: "テスト対局  三麻 東風 (COM)", lobby: 0, game_type: gametype::SANMA },
 ];
 
+/// One entry of the call menu: the message to send, what it would build, and what it costs us.
+#[derive(Clone, Debug)]
+pub struct MenuOption {
+    pub msg: ClientMsg,
+    pub row: draw::MeldRow,
+    /// Tiles from our hand the call would use.
+    pub consumed: Vec<Tile>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Mode {
     Normal,
     RiichiSelect,
-    Menu { title: String, options: Vec<(String, ClientMsg)>, cursor: usize },
+    Menu { title: String, options: Vec<MenuOption>, cursor: usize },
 }
 
 pub struct App {
@@ -88,6 +149,7 @@ pub struct App {
     rejoin_gpid: Option<String>,
     /// Wall-clock of an automatic reconnect attempt, so we don't spin.
     reconnect_at: Option<Instant>,
+    keys_script: Option<KeyScript>,
 }
 
 #[derive(Default)]
@@ -104,6 +166,7 @@ impl App {
         let link = open_link(&opts, cc.egui_ctx.clone());
         App {
             tile_style: opts.tile_style,
+            keys_script: opts.press.as_deref().map(KeyScript::parse),
             opts,
             keymap: Keymap::default(),
             link,
@@ -128,6 +191,12 @@ impl App {
             analysis: Analysis::default(),
             rejoin_gpid: None,
             reconnect_at: None,
+        }
+    }
+
+    fn feed_scripted_keys(&mut self, raw: &mut egui::RawInput) {
+        if let Some(s) = &mut self.keys_script {
+            s.feed(raw);
         }
     }
 
@@ -314,14 +383,14 @@ impl App {
             let n = options.len();
             match a {
                 Action::Choice(i) => {
-                    if let Some((_, msg)) = options.get(i as usize - 1) {
-                        let msg = msg.clone();
+                    if let Some(o) = options.get(i as usize - 1) {
+                        let msg = o.msg.clone();
                         self.act(msg);
                     }
                 }
                 Action::Confirm => {
-                    if let Some((_, msg)) = options.get(*cursor) {
-                        let msg = msg.clone();
+                    if let Some(o) = options.get(*cursor) {
+                        let msg = o.msg.clone();
                         self.act(msg);
                     }
                 }
@@ -505,18 +574,7 @@ impl App {
             }
             Action::Tsumo if offers & offer::TSUMO != 0 => self.act(ClientMsg::Tsumo),
             Action::Kan if offers & offer::KAN != 0 => {
-                let options: Vec<(String, ClientMsg)> = self
-                    .game
-                    .kan_options()
-                    .into_iter()
-                    .map(|(closed, t)| {
-                        if closed {
-                            (format!("暗槓 {}", t.short()), ClientMsg::Ankan { hai: t })
-                        } else {
-                            (format!("加槓 {}", t.short()), ClientMsg::Kakan { hai: t })
-                        }
-                    })
-                    .collect();
+                let options = self.kan_menu();
                 self.offer_menu("カン", options);
             }
             Action::Kyuushu if offers & offer::KYUUSHU != 0 => self.act(ClientMsg::Kyuushu),
@@ -529,30 +587,60 @@ impl App {
         }
     }
 
-    fn pon_menu(&self, tile: Tile) -> Vec<(String, ClientMsg)> {
+    /// Build a menu entry: the meld it forms (claimed tile marked), and the shanten it leaves.
+    fn meld_option(&self, label: &str, msg: ClientMsg, called: Option<Tile>, consumed: Vec<Tile>, extra: &[Tile], new_meld: bool) -> MenuOption {
+        let mut tiles: Vec<(Tile, bool)> = consumed.iter().map(|t| (*t, false)).collect();
+        tiles.extend(extra.iter().map(|t| (*t, false)));
+        if let Some(c) = called {
+            tiles.push((c, true));
+        }
+        tiles.sort_by_key(|(t, _)| (t.kind(), !t.is_red()));
+        let note = self.after_call_note(&consumed, new_meld);
+        MenuOption { msg, row: draw::MeldRow { label: label.to_string(), tiles, note }, consumed }
+    }
+
+    /// What our hand looks like after giving up `consumed` and gaining a meld.
+    fn after_call_note(&self, consumed: &[Tile], new_meld: bool) -> String {
+        let mut c = counts(&self.game.all_tiles());
+        for t in consumed {
+            let k = t.kind() as usize;
+            c[k] = c[k].saturating_sub(1);
+        }
+        let melds = self.game.players[0].melds.iter().filter(|m| m.kind != MeldKind::Nuki).count() + usize::from(new_meld);
+        match hand::shanten(&c, melds) {
+            i8::MIN..=-1 => "→ 和了".to_string(),
+            0 => "→ テンパイ".to_string(),
+            n => format!("→ {n}向聴"),
+        }
+    }
+
+    fn pon_menu(&self, tile: Tile) -> Vec<MenuOption> {
         self.game
             .pon_options(tile)
             .into_iter()
-            .map(|(a, b)| (format!("ポン {} {}", a.short(), b.short()), ClientMsg::Pon { hai0: a, hai1: b }))
+            .map(|(a, b)| self.meld_option("ポン", ClientMsg::Pon { hai0: a, hai1: b }, Some(tile), vec![a, b], &[], true))
             .collect()
     }
 
-    fn chi_menu(&self, tile: Tile) -> Vec<(String, ClientMsg)> {
+    fn chi_menu(&self, tile: Tile) -> Vec<MenuOption> {
         self.game
             .chi_options(tile)
             .into_iter()
-            .map(|(a, b)| (format!("チー {} {}", a.short(), b.short()), ClientMsg::Chi { hai0: a, hai1: b }))
+            .map(|(a, b)| self.meld_option("チー", ClientMsg::Chi { hai0: a, hai1: b }, Some(tile), vec![a, b], &[], true))
             .collect()
     }
 
     /// Everything we could do with the offered tile, best first: ron, kan, pon, chi.
-    fn claim_menu(&self, tile: Tile, offers: u8) -> Vec<(String, ClientMsg)> {
+    fn claim_menu(&self, tile: Tile, offers: u8) -> Vec<MenuOption> {
         let mut v = Vec::new();
         if offers & offer::RON != 0 {
-            v.push(("ロン".to_string(), ClientMsg::Ron));
+            let mut o = self.meld_option("ロン", ClientMsg::Ron, Some(tile), Vec::new(), &[], false);
+            o.row.note = "→ 和了".into();
+            v.push(o);
         }
         if offers & offer::KAN != 0 {
-            v.push((format!("カン {}", tile.short()), ClientMsg::Daiminkan));
+            let mine: Vec<Tile> = self.game.all_tiles().into_iter().filter(|t| t.kind() == tile.kind()).take(3).collect();
+            v.push(self.meld_option("カン", ClientMsg::Daiminkan, Some(tile), mine, &[], true));
         }
         if offers & offer::PON != 0 {
             v.extend(self.pon_menu(tile));
@@ -561,6 +649,32 @@ impl App {
             v.extend(self.chi_menu(tile));
         }
         v
+    }
+
+    /// Ankan and kakan available on our own turn.
+    fn kan_menu(&self) -> Vec<MenuOption> {
+        let all = self.game.all_tiles();
+        self.game
+            .kan_options()
+            .into_iter()
+            .map(|(closed, t)| {
+                if closed {
+                    let four: Vec<Tile> = all.iter().copied().filter(|x| x.kind() == t.kind()).take(4).collect();
+                    self.meld_option("暗槓", ClientMsg::Ankan { hai: t }, None, four, &[], true)
+                } else {
+                    // the pon is already melded; only the fourth tile leaves our hand
+                    let pon: Vec<Tile> = self
+                        .game
+                        .players[0]
+                        .melds
+                        .iter()
+                        .find(|m| m.kind == MeldKind::Pon && m.base_kind() == t.kind())
+                        .map(|m| m.tiles.clone())
+                        .unwrap_or_default();
+                    self.meld_option("加槓", ClientMsg::Kakan { hai: t }, None, vec![t], &pon, false)
+                }
+            })
+            .collect()
     }
 
     fn claim_key(&mut self, a: Action, tile: Tile, offers: u8) {
@@ -588,14 +702,22 @@ impl App {
         }
     }
 
-    fn offer_menu(&mut self, title: &str, options: Vec<(String, ClientMsg)>) {
+    fn offer_menu(&mut self, title: &str, options: Vec<MenuOption>) {
         match options.len() {
             0 => self.status = format!("{title}: 選択肢なし"),
             1 => {
-                let msg = options[0].1.clone();
+                let msg = options[0].msg.clone();
                 self.act(msg);
             }
             _ => self.mode = Mode::Menu { title: title.to_string(), options, cursor: 0 },
+        }
+    }
+
+    /// Tiles the highlighted menu entry would take from our hand.
+    fn menu_consumed(&self) -> &[Tile] {
+        match &self.mode {
+            Mode::Menu { options, cursor, .. } => options.get(*cursor).map(|o| o.consumed.as_slice()).unwrap_or(&[]),
+            _ => &[],
         }
     }
 
@@ -782,8 +904,9 @@ impl App {
             Phase::Playing => {
                 if let Mode::Menu { options, cursor, .. } = &self.mode {
                     parts.push(format!("[{}] 選ぶ", k(Action::Left) + "/" + &k(Action::Right)));
-                    if let Some((label, _)) = options.get(*cursor) {
-                        parts.push(format!("[{}] {label}", k(Action::Confirm)));
+                    if let Some(o) = options.get(*cursor) {
+                        let shape: Vec<String> = o.row.tiles.iter().map(|(t, c)| if *c { format!("[{}]", t.short()) } else { t.short() }).collect();
+                        parts.push(format!("[{}] {} {}", k(Action::Confirm), o.row.label, shape.join("")));
                     }
                     parts.push(format!("[1-{}] 直接", options.len()));
                     parts.push(format!("[{}] 戻る", k(Action::Cancel)));
@@ -930,6 +1053,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.feed_scripted_keys(raw_input);
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         self.handle_net(ctx);
@@ -1015,6 +1142,8 @@ impl eframe::App for App {
                             game: &self.game,
                             sel: self.sel,
                             sel_drawn: self.sel_drawn,
+                            menu_open: matches!(self.mode, Mode::Menu { .. }),
+                            menu_consumed: self.menu_consumed(),
                             split_labels: (&split_labels.0, &split_labels.1),
                             riichi_mode: matches!(self.mode, Mode::RiichiSelect),
                             legal: &self.legal_cache,
@@ -1025,21 +1154,8 @@ impl eframe::App for App {
                         };
                         draw::table(ui.painter(), &lay, &view);
                         if let Mode::Menu { title, options, cursor } = &self.mode {
-                            let p = ui.painter();
-                            let h = 30.0 * (options.len() as f32 + 1.5);
-                            let r = Rect::from_center_size(pos2(lay.center.x, lay.rect.bottom() - lay.hand.y * 2.6), vec2(380.0, h));
-                            p.rect_filled(r, 8.0, Color32::from_rgba_unmultiplied(10, 25, 18, 235));
-                            p.text(pos2(r.left() + 16.0, r.top() + 20.0), Align2::LEFT_CENTER, title, FontId::proportional(18.0), draw::CURSOR);
-                            for (i, (label, _)) in options.iter().enumerate() {
-                                let y = r.top() + 50.0 + 30.0 * i as f32;
-                                let hot = i == *cursor;
-                                if hot {
-                                    let row = Rect::from_min_size(pos2(r.left() + 6.0, y - 14.0), vec2(r.width() - 12.0, 28.0));
-                                    p.rect_filled(row, 4.0, Color32::from_rgba_unmultiplied(0xff, 0xd7, 0x3a, 50));
-                                }
-                                let col = if hot { draw::CURSOR } else { draw::TEXT };
-                                p.text(pos2(r.left() + 16.0, y), Align2::LEFT_CENTER, format!("[{}] {label}", i + 1), FontId::proportional(17.0), col);
-                            }
+                            let rows: Vec<draw::MeldRow> = options.iter().map(|o| o.row.clone()).collect();
+                            draw::menu(ui.painter(), &lay, title, &rows, *cursor, self.game.hand.len());
                         }
                         if matches!(self.game.phase, Phase::RoundEnd | Phase::GameOver) {
                             draw::result_overlay(ui.painter(), &lay, &self.game);

@@ -141,6 +141,17 @@ impl Layout {
     }
 }
 
+/// One row of the call menu: the meld it would build, drawn as tiles.
+#[derive(Clone, Debug, Default)]
+pub struct MeldRow {
+    /// What the call is called, e.g. "チー".
+    pub label: String,
+    /// The resulting meld in ascending order; the flag marks the claimed tile.
+    pub tiles: Vec<(Tile, bool)>,
+    /// Result of making this call, e.g. "→ テンパイ".
+    pub note: String,
+}
+
 /// One wait for the info panel.
 pub struct WaitInfo {
     pub kind: u8,
@@ -161,6 +172,10 @@ pub struct View<'a> {
     pub game: &'a GameState,
     pub sel: (usize, usize),
     pub sel_drawn: bool,
+    /// A call menu is open, so the hand cursor is not the active selection.
+    pub menu_open: bool,
+    /// Our tiles the highlighted menu entry would use.
+    pub menu_consumed: &'a [Tile],
     pub split_labels: (&'a str, &'a str),
     pub riichi_mode: bool,
     pub legal: &'a [Tile],
@@ -342,7 +357,7 @@ fn our_hand(p: &Painter, lay: &Layout, v: &View) {
     let g = v.game;
     let n = g.hand.len();
     let (lo, hi) = v.sel;
-    let active = g.is_our_turn();
+    let active = g.is_our_turn() && !v.menu_open;
     let group = active && !v.sel_drawn && hi - lo > 1;
     if group && lo < n {
         let a = lay.hand_tile_rect(lo, n);
@@ -369,11 +384,21 @@ fn our_hand(p: &Painter, lay: &Layout, v: &View) {
     let draw_one = |i: usize, t: Tile, selected: bool, raise: f32| {
         let mut r = lay.hand_tile_rect(i, n);
         let legal = v.riichi_mode && v.legal.iter().any(|l| l.kind() == t.kind());
-        if raise > 0.0 {
-            r = r.translate(vec2(0.0, -lay.gap * raise));
+        let used = v.menu_consumed.contains(&t);
+        if raise > 0.0 || used {
+            r = r.translate(vec2(0.0, -lay.gap * if used { 0.8 } else { raise }));
         }
-        let outline = if selected { Some(CURSOR) } else if legal { Some(LEGAL) } else { None };
-        tile(p, r, Some(t), lay.style, TileOpts { outline, dim: v.riichi_mode && !legal, rot: Rot::R0 });
+        let outline = if used {
+            Some(CLAIM)
+        } else if selected {
+            Some(CURSOR)
+        } else if legal {
+            Some(LEGAL)
+        } else {
+            None
+        };
+        let dim = (v.riichi_mode && !legal) || (v.menu_open && !used);
+        tile(p, r, Some(t), lay.style, TileOpts { outline, dim, rot: Rot::R0 });
         if dora.contains(&t.kind()) {
             p.circle_filled(pos2(r.left() + 6.0, r.top() + 6.0), 3.5, CURSOR);
         }
@@ -509,6 +534,54 @@ fn info_panel(p: &Painter, lay: &Layout, info: &Info) {
     for (line, col) in &info.lines {
         p.text(pos2(x, y), Align2::LEFT_CENTER, line, FontId::monospace(fs * 0.9), *col);
         y += fs * 1.45;
+    }
+}
+
+/// The call menu: one row per possible meld, drawn as the tiles it would produce.
+/// The claimed tile is turned sideways and outlined, exactly as it will sit in the meld.
+pub fn menu(p: &Painter, lay: &Layout, title: &str, rows: &[MeldRow], cursor: usize, hand_len: usize) {
+    let fs = (lay.hand.y * 0.28).clamp(13.0, 19.0);
+    let ts = lay.small;
+    let row_h = (ts.y + fs * 0.7).max(fs * 2.0);
+    let label_w = fs * 3.6;
+    let tiles_w = ts.x * 4.0 + ts.y + 14.0;
+    let note_w = rows.iter().map(|r| r.note.chars().count()).max().unwrap_or(0) as f32 * fs * 0.62 + fs;
+    let w = fs * 2.0 + label_w + tiles_w + note_w;
+    let h = fs * 2.4 + rows.len() as f32 * row_h + fs * 0.8;
+    // sit above the hand, tucked to its left so the centre box stays readable
+    let hand = lay.hand_tile_rect(0, hand_len);
+    let margin = lay.gap * 0.5;
+    let room = hand.left() - lay.rect.left() - margin;
+    let left = if room >= w { (hand.left() - lay.gap - w).max(lay.rect.left() + margin) } else { lay.center.x - w / 2.0 };
+    let r = Rect::from_min_size(pos2(left, hand.top() - lay.gap * 1.4 - h), vec2(w, h));
+    p.rect(r, CornerRadius::same(8), PANEL, Stroke::new(1.5, CURSOR), StrokeKind::Inside);
+    p.text(pos2(r.left() + fs, r.top() + fs * 1.1), Align2::LEFT_CENTER, title, FontId::proportional(fs * 1.1), CURSOR);
+
+    let mut y = r.top() + fs * 2.4 + row_h / 2.0;
+    for (i, row) in rows.iter().enumerate() {
+        let hot = i == cursor;
+        if hot {
+            let band = Rect::from_min_size(pos2(r.left() + 5.0, y - row_h / 2.0), vec2(r.width() - 10.0, row_h));
+            p.rect_filled(band, 5.0, Color32::from_rgba_unmultiplied(0xff, 0xd7, 0x3a, 45));
+        }
+        let col = if hot { CURSOR } else { TEXT };
+        p.text(pos2(r.left() + fs, y), Align2::LEFT_CENTER, format!("{}  {}", i + 1, row.label), FontId::proportional(fs), col);
+        let mut x = r.left() + fs + label_w;
+        let top = y - ts.y / 2.0;
+        for (t, called) in &row.tiles {
+            let rect = if *called {
+                Rect::from_min_size(pos2(x, top + ts.y - ts.x), vec2(ts.y, ts.x))
+            } else {
+                Rect::from_min_size(pos2(x, top), ts)
+            };
+            let opts = TileOpts { outline: called.then_some(CLAIM), dim: false, rot: if *called { Rot::R270 } else { Rot::R0 } };
+            tile(p, rect, Some(*t), lay.style, opts);
+            x += rect.width() + 2.0;
+        }
+        if !row.note.is_empty() {
+            p.text(pos2(r.right() - fs, y), Align2::RIGHT_CENTER, &row.note, FontId::proportional(fs * 0.9), if hot { TEXT } else { TEXT_DIM });
+        }
+        y += row_h;
     }
 }
 

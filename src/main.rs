@@ -58,6 +58,10 @@ struct Args {
     /// Show every tile in both styles instead of the lobby (artwork check).
     #[arg(long)]
     tilesheet: bool,
+
+    /// Timed synthetic key presses for testing, e.g. "1500:c,2200:2".
+    #[arg(long)]
+    press: Option<String>,
 }
 
 fn main() -> eframe::Result {
@@ -76,6 +80,7 @@ fn main() -> eframe::Result {
         verbose: args.verbose,
         tile_style: if args.tiles.starts_with('m') { ui::face::TileStyle::Modern } else { ui::face::TileStyle::Traditional },
         tilesheet: args.tilesheet,
+        press: args.press,
     };
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]).with_title("天鳳 / mahjong"),
