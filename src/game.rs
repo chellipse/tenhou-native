@@ -50,6 +50,55 @@ pub enum PendingKind {
     Claim { tile: Tile, from: u8 },
 }
 
+/// Why the client refuses to send a discard. Neither rule is enforced by the server —
+/// the official client is the only thing stopping you, so we have to be too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DiscardBlock {
+    /// Our riichi has locked the hand: only the tile we just drew may go.
+    Riichi,
+    /// 喰い替え: the tile we called, or the far end of the run we called into.
+    Kuikae,
+}
+
+impl DiscardBlock {
+    pub fn note(self) -> &'static str {
+        match self {
+            DiscardBlock::Riichi => "立直中はツモ切りのみ",
+            DiscardBlock::Kuikae => "喰い替えはできません",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            DiscardBlock::Riichi => "立直",
+            DiscardBlock::Kuikae => "喰替",
+        }
+    }
+}
+
+/// Tile kinds barred by kuikae after our own chi or pon, as the official client works it
+/// out: the tile we called, and — when our own two tiles were consecutive, so the call
+/// filled one end of a run — the tile at the other end as well.
+fn kuikae_kinds(meld: &Meld) -> Vec<u8> {
+    let Some(called) = meld.called else { return Vec::new() };
+    let mut ours: Vec<u8> = meld.tiles.iter().filter(|t| Some(**t) != meld.called).map(|t| t.kind()).collect();
+    ours.sort_unstable();
+    let run = matches!(ours[..], [a, b] if a < 27 && a % 9 < 8 && b == a + 1);
+    if !run {
+        // kanchan chi, or a pon: only the called tile itself
+        return vec![called.kind()];
+    }
+    let (a, b) = (ours[0], ours[1]);
+    let mut out = Vec::new();
+    if a % 9 > 0 {
+        out.push(a - 1);
+    }
+    if b % 9 < 8 {
+        out.push(b + 1);
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct Pending {
     pub kind: PendingKind,
@@ -111,6 +160,8 @@ pub struct GameState {
     pub claim_is_kakan: bool,
     /// Thinking time: per-turn allowance plus the bank left for this hand.
     pub clock: Clock,
+    /// Tile kinds our own chi/pon has just barred from the discard that follows it.
+    pub kuikae: Vec<u8>,
 }
 
 impl Default for GameState {
@@ -150,6 +201,7 @@ impl Default for GameState {
             double_riichi: false,
             claim_is_kakan: false,
             clock: Clock::default(),
+            kuikae: Vec::new(),
         }
     }
 }
@@ -173,6 +225,22 @@ impl GameState {
     }
 
     /// Time limit for the current decision: (base, bank) seconds.
+    /// Whether we are allowed to discard `t` right now. The server accepts both of these,
+    /// so refusing them is up to us.
+    pub fn discard_block(&self, t: Tile) -> Option<DiscardBlock> {
+        if self.players[0].riichi {
+            if let Some(d) = self.drawn {
+                if d.kind() != t.kind() {
+                    return Some(DiscardBlock::Riichi);
+                }
+            }
+        }
+        if self.kuikae.contains(&t.kind()) {
+            return Some(DiscardBlock::Kuikae);
+        }
+        None
+    }
+
     /// Book the time our last decision took, so the bank carries to the next one.
     pub fn spend_clock(&mut self) {
         if let Some(p) = &self.pending {
@@ -229,6 +297,7 @@ impl GameState {
             ServerMsg::Init(d) => self.start_round(d),
             ServerMsg::Draw { who, tile, offers } => {
                 self.turn = Some(*who);
+                self.kuikae.clear();
                 if self.rinshan_next && *who == 0 {
                     self.rinshan = true;
                     self.rinshan_next = false;
@@ -250,6 +319,9 @@ impl GameState {
             ServerMsg::Discard { who, tile, tsumogiri, offers } => {
                 let who = *who as usize;
                 self.turn = Some(who as u8);
+                if who == 0 {
+                    self.kuikae.clear();
+                }
                 let riichi = std::mem::take(&mut self.players[who].riichi_declaring);
                 self.players[who].discards.push(Discard { tile: *tile, tsumogiri: *tsumogiri, riichi, called: false });
                 self.last_discard = Some((who as u8, self.players[who].discards.len() - 1));
@@ -385,6 +457,7 @@ impl GameState {
     fn start_round(&mut self, d: &InitData) {
         self.phase = Phase::Playing;
         self.clock.reset_hand();
+        self.kuikae.clear();
         self.round = d.round;
         self.honba = d.honba;
         self.riichi_sticks = d.riichi_sticks;
@@ -475,11 +548,10 @@ impl GameState {
             _ => p.melds.push(meld.clone()),
         }
         self.pending = match meld.kind {
-            MeldKind::Chi | MeldKind::Pon => Some(Pending {
-                kind: PendingKind::OurTurn { drawn: None },
-                offers: 0,
-                since: Instant::now(),
-            }),
+            MeldKind::Chi | MeldKind::Pon => {
+                self.kuikae = kuikae_kinds(meld);
+                Some(Pending { kind: PendingKind::OurTurn { drawn: None }, offers: 0, since: Instant::now() })
+            }
             _ => None, // a rinshan draw (T) follows for kans; nothing for nuki until the draw
         };
     }
@@ -680,5 +752,81 @@ impl GameState {
             return Vec::new();
         }
         hand::waits(&counts(&self.hand))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "1s2s3s" -> tiles, using a fresh copy of each kind.
+    fn tiles(spec: &str) -> Vec<Tile> {
+        let mut seen = [0u8; 34];
+        spec.as_bytes()
+            .chunks(2)
+            .map(|c| {
+                let base: u8 = match c[1] {
+                    b'm' => 0,
+                    b'p' => 9,
+                    _ => 18,
+                };
+                let kind = base + (c[0] - b'0') - 1;
+                seen[kind as usize] += 1;
+                Tile(kind * 4 + seen[kind as usize] - 1)
+            })
+            .collect()
+    }
+
+    /// A chi/pon of `spec` where `called` is the index of the claimed tile.
+    fn call(kind: MeldKind, spec: &str, called: usize) -> Meld {
+        let tiles = tiles(spec);
+        Meld { kind, called: Some(tiles[called]), tiles, from: 3, raw: 0 }
+    }
+
+    fn kinds(m: &Meld) -> Vec<String> {
+        kuikae_kinds(m).iter().map(|k| crate::tile::short_of_kind(*k, false)).collect()
+    }
+
+    #[test]
+    fn kuikae_bars_the_called_tile_and_the_suji_end() {
+        // 2s3s + called 1s: the 1s itself, and the 4s at the other end of the run
+        assert_eq!(kinds(&call(MeldKind::Chi, "1s2s3s", 0)), ["1s", "4s"]);
+        // 4s5s + called 6s: the 6s, and the 3s below
+        assert_eq!(kinds(&call(MeldKind::Chi, "4s5s6s", 2)), ["3s", "6s"]);
+    }
+
+    #[test]
+    fn kuikae_bars_only_the_called_tile_for_a_kanchan_or_pon() {
+        assert_eq!(kinds(&call(MeldKind::Chi, "4s5s6s", 1)), ["5s"]);
+        assert_eq!(kinds(&call(MeldKind::Pon, "5p5p5p", 0)), ["5p"]);
+    }
+
+    #[test]
+    fn kuikae_stops_at_the_ends_of_a_suit() {
+        // 1m2m + called 3m: no 0m to bar, and the run must not wrap into pinzu
+        assert_eq!(kinds(&call(MeldKind::Chi, "1m2m3m", 2)), ["3m"]);
+        assert_eq!(kinds(&call(MeldKind::Chi, "7s8s9s", 0)), ["7s"]);
+    }
+
+    #[test]
+    fn riichi_locks_everything_but_the_drawn_tile() {
+        let mut g = GameState::default();
+        g.hand = tiles("1m2m3m");
+        g.drawn = Some(tiles("9p")[0]);
+        assert_eq!(g.discard_block(g.hand[0]), None);
+        g.players[0].riichi = true;
+        assert_eq!(g.discard_block(g.hand[0]), Some(DiscardBlock::Riichi));
+        assert_eq!(g.discard_block(g.drawn.unwrap()), None);
+    }
+
+    #[test]
+    fn a_called_chi_bars_the_swap_until_we_discard() {
+        let mut g = GameState::default();
+        g.hand = tiles("2s3s4s");
+        g.apply_own_meld(&call(MeldKind::Chi, "1s2s3s", 0));
+        assert_eq!(g.discard_block(tiles("4s")[0]), Some(DiscardBlock::Kuikae));
+        assert_eq!(g.discard_block(tiles("9m")[0]), None);
+        g.apply(&ServerMsg::Discard { who: 0, tile: tiles("9m")[0], tsumogiri: false, offers: 0 });
+        assert!(g.kuikae.is_empty());
     }
 }

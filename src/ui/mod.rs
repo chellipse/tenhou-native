@@ -482,6 +482,10 @@ impl App {
 
     /// Try to discard `t`, honouring riichi mode.
     fn discard(&mut self, t: Tile) {
+        if let Some(b) = self.game.discard_block(t) {
+            self.status = b.note().into();
+            return;
+        }
         if matches!(self.mode, Mode::RiichiSelect) {
             if !self.legal_cache.iter().any(|l| l.kind() == t.kind()) {
                 self.status = "その牌ではテンパイしません".into();
@@ -874,8 +878,12 @@ impl App {
             PendingKind::OurTurn { drawn } => {
                 if p.offers & offer::TSUMO != 0 {
                     self.act(ClientMsg::Tsumo);
-                } else if let Some(t) = drawn.or_else(|| self.game.hand.last().copied()) {
-                    self.act(ClientMsg::Discard(t));
+                } else {
+                    // after a call there is no drawn tile, and some of the hand may be barred
+                    let pick = drawn.or_else(|| self.game.hand.iter().rev().find(|t| self.game.discard_block(**t).is_none()).copied());
+                    if let Some(t) = pick {
+                        self.act(ClientMsg::Discard(t));
+                    }
                 }
             }
             PendingKind::Claim { .. } => {
@@ -915,6 +923,12 @@ impl App {
                     let o = p.offers;
                     match p.kind {
                         PendingKind::OurTurn { .. } => {
+                            if self.game.players[0].riichi {
+                                parts.push("立直中: ツモ切りのみ".into());
+                            } else if !self.game.kuikae.is_empty() {
+                                let tiles: Vec<String> = self.game.kuikae.iter().map(|k| crate::tile::short_of_kind(*k, false)).collect();
+                                parts.push(format!("喰い替え禁止: {}", tiles.join(" ")));
+                            }
                             parts.push(format!("[{}] 移動", k(Action::Left) + "/" + &k(Action::Right)));
                             parts.push(format!("[{}] 絞る", k(Action::SplitLeft) + "/" + &k(Action::SplitRight)));
                             if !self.sel_history.is_empty() {

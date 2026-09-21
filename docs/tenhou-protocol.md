@@ -218,6 +218,37 @@ of the same setup vary by ~10 s, so the sweep is coarse. It never auto-discards 
 no warning. Since test-play `GO` carries no `gpid`, a client dropped this way cannot
 rejoin: logging back in yields only `LN`.
 
+## Rules the server does not enforce
+
+The server checks that an action is *possible* — it rejects a chi you cannot assemble —
+but not that it is *legal* under tenhou's own rules. Two discard restrictions live only
+in the client, in `xc()`, the function that grays out hand tiles:
+
+```js
+if("T"==a.tag&&q[64])for(e=q[32].length-1,l[e]|=X.ya,--e;0<=e;--e)l[e]|=X.Eb;  // riichi: only the drawn tile
+…
+1==(a[0][2]>>2)-(a[0][1]>>2)                      // our two tiles are consecutive
+  ? (g[(a[0][1]>>2)-1]=1, g[(a[0][2]>>2)+1]=1)    // …so both ends of the run are barred
+  : g[a[0][0]>>2]=1                                // kanchan chi or pon: the called tile only
+```
+
+`a[0]` is the meld with the called tile first, so after a two-sided chi both the tile you
+called and the suji tile at the far end go, while a kanchan chi or a pon bars only the
+called kind.
+
+**Kuikae is accepted by the server.** Tested on the COM tables by calling chi and then
+deliberately discarding the barred tile:
+
+```
+>> {"tag":"N","type":3,"hai0":77,"hai1":80}   chi 123s, called the 1s
+>> {"tag":"D","p":87}                          discard 4s — suji kuikae
+<< {"tag":"D87"}                               echoed back, play continues
+```
+
+The same-tile form (chi 456s calling the 6s, then discarding our other 6s) is likewise
+accepted. Whether the server also accepts a discard that breaks the riichi lock is
+untested — our client refuses both regardless.
+
 ## Identity
 
 `HELO.name` is either `NoName` (anonymous, 一般 only, no stats) or an ID string that the

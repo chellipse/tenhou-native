@@ -74,6 +74,10 @@ shape is sent immediately without a menu.
   riichi tiles lying sideways, called tiles turned in melds, the latest discard outlined.
 - **Clock** beside the hand whenever it is your decision: seconds left, the per-turn allowance and
   the hand's remaining bank as separate bars. See [Thinking time](#thinking-time).
+- **Barred tiles** are dimmed and the discard is refused: 喰い替え after your own chi or pon (the
+  tile you called, plus the far end of the run when your two tiles were consecutive — marked
+  喰替), and every tile but the drawn one once your riichi is live. Neither is enforced by the
+  server, so the client is the only guard; see `docs/tenhou-protocol.md`.
 
 ## Thinking time
 

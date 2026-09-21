@@ -4,7 +4,7 @@
 use super::canvas::{Canvas, Rot, upright_rect};
 use super::face::{self, TileStyle};
 use crate::clock::{Clock, Tick};
-use crate::game::{GameState, PendingKind, Phase, RoundResult};
+use crate::game::{DiscardBlock, GameState, PendingKind, Phase, RoundResult};
 use crate::meld::{Meld, MeldKind};
 use crate::names;
 use crate::tile::{Tile, wind_glyph};
@@ -468,6 +468,7 @@ fn our_hand(p: &Painter, lay: &Layout, v: &View) {
         let mut r = lay.hand_tile_rect(i, n);
         let legal = v.riichi_mode && v.legal.iter().any(|l| l.kind() == t.kind());
         let used = v.menu_consumed.contains(&t);
+        let block = if active { g.discard_block(t) } else { None };
         if raise > 0.0 || used {
             r = r.translate(vec2(0.0, -lay.gap * if used { 0.8 } else { raise }));
         }
@@ -480,15 +481,21 @@ fn our_hand(p: &Painter, lay: &Layout, v: &View) {
         } else {
             None
         };
-        let dim = (v.riichi_mode && !legal) || (v.menu_open && !used);
+        let dim = (v.riichi_mode && !legal) || (v.menu_open && !used) || block.is_some();
         tile(p, r, Some(t), lay.style, TileOpts { outline, dim, rot: Rot::R0 });
         if dora.contains(&t.kind()) {
             p.circle_filled(pos2(r.left() + 6.0, r.top() + 6.0), 3.5, CURSOR);
         }
-        if active && v.furiten_warn.get(i).copied().unwrap_or(false) {
+        // a barred tile says why; otherwise warn about discarding into furiten
+        let label = match block {
+            Some(DiscardBlock::Kuikae) => Some(DiscardBlock::Kuikae.badge()),
+            _ if active && v.furiten_warn.get(i).copied().unwrap_or(false) => Some("振聴"),
+            _ => None,
+        };
+        if let Some(label) = label {
             let badge = Rect::from_center_size(pos2(r.center().x, r.top() - lay.gap * 1.5), vec2(lay.hand.x * 0.9, lay.hand.y * 0.26));
             p.rect(badge, CornerRadius::same(4), RED, Stroke::NONE, StrokeKind::Inside);
-            p.text(badge.center(), Align2::CENTER_CENTER, "振聴", FontId::proportional(badge.height() * 0.75), TEXT);
+            p.text(badge.center(), Align2::CENTER_CENTER, label, FontId::proportional(badge.height() * 0.75), TEXT);
         }
     };
     for (i, t) in g.hand.iter().enumerate() {
