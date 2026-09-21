@@ -1274,6 +1274,9 @@ fn install_fonts(ctx: &egui::Context) {
         if let Ok(bytes) = std::fs::read(&path) {
             let mut data = egui::FontData::from_owned(bytes);
             data.index = index;
+            // Variable CJK fonts can default to Thin after the named instance is stripped.
+            // Request Regular explicitly; static fonts ignore variation coordinates.
+            data.tweak.coords.push("wght", 400.0);
             fonts.font_data.insert("cjk".into(), std::sync::Arc::new(data));
             for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 fonts.families.entry(fam).or_default().push("cjk".into());
