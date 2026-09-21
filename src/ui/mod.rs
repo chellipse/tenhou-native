@@ -217,6 +217,7 @@ impl App {
     /// Send an in-game action and stop showing the prompt for it.
     fn act(&mut self, msg: ClientMsg) {
         self.send(msg);
+        self.game.spend_clock();
         self.game.pending = None;
         self.mode = Mode::Normal;
         self.confirm_armed = false;
@@ -979,12 +980,10 @@ impl App {
         parts.join("   ")
     }
 
-    fn timer_fraction(&self) -> Option<f32> {
+    /// The clock for the decision in front of us, if any.
+    fn clock(&self) -> Option<(&crate::clock::Clock, crate::clock::Tick)> {
         let p = self.game.pending.as_ref()?;
-        let (base, bank) = self.game.time_limit();
-        let total = (base + bank) as f32;
-        let el = p.since.elapsed().as_secs_f32();
-        Some(1.0 - el / total)
+        Some((&self.game.clock, self.game.clock.tick(p.since.elapsed())))
     }
 
     fn draw_lobby(&self, ui: &mut egui::Ui, rect: Rect) {
@@ -1084,7 +1083,10 @@ impl eframe::App for App {
                 }
             }
         }
-        if self.game.pending.is_some() || self.game.phase == Phase::RoundEnd {
+        if self.game.pending.is_some() {
+            // the clock is ticking on screen, so keep it smooth
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.game.phase == Phase::RoundEnd {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
 
@@ -1147,7 +1149,7 @@ impl eframe::App for App {
                             split_labels: (&split_labels.0, &split_labels.1),
                             riichi_mode: matches!(self.mode, Mode::RiichiSelect),
                             legal: &self.legal_cache,
-                            timer_fraction: self.timer_fraction(),
+                            clock: self.clock(),
                             furiten_warn: &self.analysis.furiten_warn,
                             furiten_now: self.analysis.furiten_now,
                             info: &self.analysis.info,

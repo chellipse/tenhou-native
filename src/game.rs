@@ -1,6 +1,7 @@
 //! Table state reconstructed from server messages. Seats are relative: 0 = us,
 //! 1 = shimocha (right), 2 = toimen (across), 3 = kamicha (left).
 
+use crate::clock::Clock;
 use crate::hand;
 use crate::meld::{self, Meld, MeldKind};
 use crate::protocol::{AgariData, InitData, RyuukyokuData, ServerMsg, gametype};
@@ -108,6 +109,8 @@ pub struct GameState {
     pub double_riichi: bool,
     /// The claimable tile came from a kakan (chankan ron).
     pub claim_is_kakan: bool,
+    /// Thinking time: per-turn allowance plus the bank left for this hand.
+    pub clock: Clock,
 }
 
 impl Default for GameState {
@@ -146,6 +149,7 @@ impl Default for GameState {
             our_draws: 0,
             double_riichi: false,
             claim_is_kakan: false,
+            clock: Clock::default(),
         }
     }
 }
@@ -153,10 +157,6 @@ impl Default for GameState {
 impl GameState {
     pub fn is_sanma(&self) -> bool {
         self.game_type & gametype::SANMA != 0
-    }
-
-    pub fn is_fast(&self) -> bool {
-        self.game_type & gametype::FAST != 0
     }
 
     /// Seat wind (0 = East) of a relative seat.
@@ -173,8 +173,11 @@ impl GameState {
     }
 
     /// Time limit for the current decision: (base, bank) seconds.
-    pub fn time_limit(&self) -> (u32, u32) {
-        if self.is_fast() { (3, 5) } else { (5, 10) }
+    /// Book the time our last decision took, so the bank carries to the next one.
+    pub fn spend_clock(&mut self) {
+        if let Some(p) = &self.pending {
+            self.clock.spend(p.since.elapsed());
+        }
     }
 
     pub fn all_tiles(&self) -> Vec<Tile> {
@@ -190,6 +193,7 @@ impl GameState {
             ServerMsg::Go { game_type, lobby, gpid } => {
                 self.game_type = *game_type;
                 self.lobby = *lobby;
+                self.clock = Clock::new(*lobby, *game_type);
                 self.player_count = if self.is_sanma() { 3 } else { 4 };
                 self.phase = Phase::Starting;
                 self.final_scores = None;
@@ -380,6 +384,7 @@ impl GameState {
 
     fn start_round(&mut self, d: &InitData) {
         self.phase = Phase::Playing;
+        self.clock.reset_hand();
         self.round = d.round;
         self.honba = d.honba;
         self.riichi_sticks = d.riichi_sticks;

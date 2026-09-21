@@ -14,8 +14,8 @@ The protocol is a thin JSON re-encoding of the classic Tenhou XML protocol, so t
 | Framing | One JSON object per text frame, always with a `"tag"` field. |
 | Also accepted | Raw XML strings. The client sends `<Z/>`, `<BYE/>`, `<PXR V="…"/>`, `<DATE />` as literal strings on the same socket. |
 | Keepalive | Send `<Z/>` every 10 s (client does every 2 s while waiting for a match). Server drops idle sockets after ~30 s. |
-| Idle timeout | Server closes after ~30 s of no expected reply (e.g. if you never send `NEXTREADY`). |
-| Reconnect | On close, the web client just reloads the page; `HELO` with `gpid` (last game id from `GO`) re-enters a running game. |
+| Idle timeout | Keepalives do **not** count as answering. When the server is waiting for a move it closes the socket after ~50 s and up (see [Thinking time](#thinking-time)). |
+| Reconnect | On close, the web client just reloads the page; `HELO` with `gpid` (last game id from `GO`) re-enters a running game. Test-play games carry no `gpid` and cannot be rejoined. |
 
 All attribute values arrive as **strings** even when numeric (`"oya":"2"`, `"t":"4"`).
 The client coerces with `~~x`.
@@ -185,6 +185,38 @@ Bitmask, identical to the classic `GO type=`:
 Examples: `"0,1"` 4p tonpuu 一般 with aka+kuitan, `"0,9"` 4p hanchan 一般, `"0,64"`
 4p tonpuu **test play vs COM** (used by the probe), `"0,16"` 3p test play.
 A queued join is cancelled with `{"tag":"JOIN"}` (no `t`).
+
+## Thinking time
+
+No message carries any timing, and the server never prompts. The clock is entirely a
+client-side construct, implemented in `latest.js` by the `rc` object — `kk` picks the
+constants, `o` starts a countdown, `qa` stops it:
+
+```js
+z.Qe=z.Se=z.Ue=1E3*(t.ed(z.ic,z.H)?3:5);   // per-turn allowance, fast tables : the rest
+z.Re=z.Te=z.Ve=1E3*(t.ed(z.ic,z.H)?5:10);  // bank, granted once per hand
+a=(m||l)+g+1E3;                             // countdown = allowance + bank (+1 s so "0" shows)
+a<g&&(g=1E3*~~(0>a?0:a/1E3));               // time past the allowance comes out of the bank
+vg:function(){g<e&&(g+=1E3);…}              // answering within 1 s puts 1 s back
+kg:function(){…z.zg(k.ma)…}                 // at zero the client discards for you
+```
+
+* Allowance is per decision (draw *and* call offers), bank is per hand; `rc.kk()` is
+  called from the INIT/REINIT handler, so the bank refills every hand.
+* `t.ed(lobby, type)` is the speed rule: in lobby 0 a chip table (bits 512/1024) uses the
+  short clock for tonpuu games, otherwise it is the 速 bit. So test play (`"0,64"`) is 3 s + 5 s.
+* Custom lobbies override all nine constants from `csrule` fields 36–44, as
+  (allowance, bank, result-screen timer) for the first hand / middle hands / last hand.
+* The result screen has its own flat 5 s timer with no bank, after which the client
+  sends `NEXTREADY` itself.
+
+**The server's own patience is separate and much longer.** Measured against the COM
+tables by answering nothing while still sending `<Z/>` (`tools/tenhou_probe.py` plus the
+scratch probes): it sends a WebSocket Close frame after ~50 s of silence on the first
+turn, ~60 s a few turns in, ~110 s eleven turns in — it grows with the turn, and repeats
+of the same setup vary by ~10 s, so the sweep is coarse. It never auto-discards and sends
+no warning. Since test-play `GO` carries no `gpid`, a client dropped this way cannot
+rejoin: logging back in yields only `LN`.
 
 ## Identity
 

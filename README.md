@@ -37,7 +37,20 @@ holds several tiles discards the tile you just drew.
 | `Enter` | on a call offer: accept it (a menu lists the choices when there is more than one) |
 | `o` | ron |
 | `p` `c` `K` | pon / chi / kan directly |
-| `h` `l` `j` `k` + `Enter`, or `1`-`9` | pick an entry in a menu |
+| `n` `Esc` | pass on a call |
+| `9` | kyuushu kyuuhai |
+| `U` | nuki (3-player north) |
+| `h` `l` `j` `k` + `Enter`, or `1`-`9` | pick an entry in a menu, or a table in the lobby |
+| `Enter` | continue after a round result |
+| `v` `F2` | switch tile artwork between traditional faces and numerals (`--tiles` sets the default) |
+| `F5` `F6` `F7` | toggle auto-pass on calls / auto-tsumogiri after riichi / auto-win |
+| `y` | copy the game log URL (shown on the final result screen) |
+| `C-r` | reconnect; rejoins the running game when there is one |
+| `` ` `` `F12` | toggle the protocol log |
+| `?` `F1` | key help |
+| `q` `C-q` | quit (in the lobby or after a game) |
+
+All bindings live in `src/keys.rs`.
 
 When a call can be made in more than one way, a menu opens showing each option as the meld it
 would build: your tiles upright, the claimed tile turned sideways and outlined, and the shanten
@@ -45,10 +58,6 @@ you would be left with. The tiles the highlighted option takes from your hand ar
 outlined while the rest dim, so you can see the combination before committing. Move with `h`/`l`
 (or `j`/`k`), confirm with `Enter`, or press the option's number. A call with only one possible
 shape is sent immediately without a menu.
-| `v` `F2` | switch tile artwork between traditional faces and numerals (`--tiles` sets the default) |
-| `F5` `F6` `F7` | toggle auto-pass on calls / auto-tsumogiri after riichi / auto-win |
-| `y` | copy the game log URL (shown on the final result screen) |
-| `C-r` | reconnect; rejoins the running game when there is one |
 
 ## What the table shows
 
@@ -63,19 +72,26 @@ shape is sent immediately without a menu.
 - **Dead wall** with the revealed dora indicators, dora tiles in your hand marked with a dot.
 - Dealer marker (親), whose turn it is (▶), each player's score difference from you, your placement,
   riichi tiles lying sideways, called tiles turned in melds, the latest discard outlined.
+- **Clock** beside the hand whenever it is your decision: seconds left, the per-turn allowance and
+  the hand's remaining bank as separate bars. See [Thinking time](#thinking-time).
 
-Reconnection is automatic after a dropped socket mid-game: the client logs in again with the
-game id and the server replays the table state.
-| `n` `Esc` | pass on a call |
-| `9` | kyuushu kyuuhai |
-| `U` | nuki (3-player north) |
-| `1`-`9` | pick a menu entry, or a table in the lobby |
-| `Enter` | continue after a round result |
-| `` ` `` `F12` | toggle the protocol log |
-| `?` `F1` | key help |
-| `q` `C-q` | quit (in the lobby or after a game) |
+## Thinking time
 
-All bindings live in `src/keys.rs`.
+The clock beside your hand mirrors the official client, which computes it locally — the server
+sends no timing at all. Every decision gets a fresh allowance (**手番**, 5 s, or 3 s on fast
+tables including test play), and behind it a bank (**持ち時間**, 10 s / 5 s) granted once per
+hand. The allowance bar empties first; only then does the bank start draining, and whatever is
+left of it carries to your next decision, so the bank bar shows three bands: what you have left,
+what this decision is eating, and what earlier turns already took. Answering within a second puts
+a second back. The bank refills at the start of each hand.
+
+Past zero the box turns red and counts up. The official client would have discarded for you at
+that point; this one waits, but the *server* will eventually hang up on you — measured against
+the COM tables that happens somewhere after 50 s of silence, with no warning and no way back
+into a test game, since those carry no game id to rejoin with. See `docs/tenhou-protocol.md`.
+
+Reconnection is otherwise automatic after a dropped socket mid-game: the client logs in again
+with the game id and the server replays the table state.
 
 ## Layout
 

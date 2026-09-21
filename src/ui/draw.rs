@@ -3,6 +3,7 @@
 
 use super::canvas::{Canvas, Rot, upright_rect};
 use super::face::{self, TileStyle};
+use crate::clock::{Clock, Tick};
 use crate::game::{GameState, PendingKind, Phase, RoundResult};
 use crate::meld::{Meld, MeldKind};
 use crate::names;
@@ -179,7 +180,8 @@ pub struct View<'a> {
     pub split_labels: (&'a str, &'a str),
     pub riichi_mode: bool,
     pub legal: &'a [Tile],
-    pub timer_fraction: Option<f32>,
+    /// Thinking time for the decision in front of us, if there is one.
+    pub clock: Option<(&'a Clock, Tick)>,
     /// Per hand slot (index == hand_len for the drawn tile): discarding it leaves a furiten tenpai.
     pub furiten_warn: &'a [bool],
     pub furiten_now: bool,
@@ -198,13 +200,94 @@ pub fn table(p: &Painter, lay: &Layout, v: &View) {
     furiten_badge(p, lay, v);
     info_panel(p, lay, v.info);
 
-    if let Some(f) = v.timer_fraction {
-        let bar = Rect::from_min_size(
-            pos2(lay.center_box.left(), lay.center_box.bottom() + lay.gap * 0.1),
-            vec2(lay.center_box.width() * f.clamp(0.0, 1.0), 3.0),
-        );
-        p.rect_filled(bar, 0.0, if f < 0.3 { RED } else { CURSOR });
+    if let Some((c, t)) = v.clock {
+        clock_box(p, lay, v, c, &t);
     }
+}
+
+/// How long past the clock we let you sit before warning that the server is about to
+/// hang up. Measured against the COM tables it drops you somewhere after 50 s of silence.
+const DROP_WARN_SECS: u64 = 25;
+
+/// Thinking-time box beside the hand: seconds left, the per-turn allowance draining,
+/// and below it the bank for this hand, which only moves once the allowance is gone.
+fn clock_box(p: &Painter, lay: &Layout, v: &View, c: &Clock, t: &Tick) {
+    let fs = (lay.hand.y * 0.23).max(11.0);
+    let big = lay.hand.y * 0.62;
+    let bar_h = (lay.hand.y * 0.1).max(5.0);
+    let pad = lay.gap * 0.6;
+    let w = lay.hand.x * 3.4;
+    // big number, gap, turn bar + its label, bank label, bank bar
+    let h = pad * 2.0 + big + fs * 0.9 + bar_h + fs * 0.35 + fs * 1.25 + fs * 1.2 + bar_h;
+
+    let n = v.game.hand.len();
+    let hand = lay.hand_tile_rect(n, n);
+    let left = (lay.rect.right() - lay.gap - w).max(hand.right() + lay.gap * 0.5);
+    if left + w > lay.rect.right() {
+        return;
+    }
+    let r = Rect::from_min_size(pos2(left, hand.bottom() - h), vec2(w, h));
+    let hot = if t.expired() {
+        RED
+    } else if t.in_bank() {
+        CLAIM
+    } else {
+        CURSOR
+    };
+    let edge = if t.expired() { RED } else { Color32::from_white_alpha(30) };
+    p.rect(r, CornerRadius::same(8), PANEL, Stroke::new(1.0, edge), StrokeKind::Inside);
+
+    let mut y = r.top() + pad;
+    if t.expired() {
+        let over = t.over.as_secs();
+        p.text(
+            pos2(r.center().x, y + big * 0.5),
+            Align2::CENTER_CENTER,
+            format!("+{over}"),
+            FontId::monospace(big * 0.8),
+            RED,
+        );
+        let note = if over >= DROP_WARN_SECS { "切断されます" } else { "時間切れ" };
+        p.text(pos2(r.center().x, y + big + fs * 0.4), Align2::CENTER_CENTER, note, FontId::proportional(fs), RED);
+    } else {
+        p.text(
+            pos2(r.center().x, y + big * 0.5),
+            Align2::CENTER_CENTER,
+            t.shown.to_string(),
+            FontId::monospace(big),
+            if t.in_bank() { hot } else { TEXT },
+        );
+    }
+    y += big + fs * 0.9;
+
+    // per-turn allowance
+    let track = Rect::from_min_size(pos2(r.left() + pad, y), vec2(w - pad * 2.0, bar_h));
+    p.rect_filled(track, CornerRadius::same(2), Color32::from_black_alpha(90));
+    if t.base_frac > 0.0 {
+        let fill = Rect::from_min_size(track.min, vec2(track.width() * t.base_frac, bar_h));
+        p.rect_filled(fill, CornerRadius::same(2), CURSOR);
+    }
+    y += bar_h + fs * 0.35;
+    p.text(pos2(r.left() + pad, y), Align2::LEFT_TOP, format!("手番 {}秒", c.base.as_secs()), FontId::proportional(fs), TEXT_DIM);
+    y += fs * 1.25;
+
+    // bank, shared across the hand
+    let secs = t.bank_left.as_secs();
+    let label = if t.in_bank() { hot } else { TEXT_DIM };
+    p.text(pos2(r.left() + pad, y), Align2::LEFT_TOP, "持ち時間", FontId::proportional(fs), label);
+    p.text(pos2(r.right() - pad, y), Align2::RIGHT_TOP, format!("{secs}秒"), FontId::proportional(fs), label);
+    y += fs * 1.2;
+    // Three bands: what is left, what this decision is eating, what earlier turns took.
+    let track = Rect::from_min_size(pos2(r.left() + pad, y), vec2(w - pad * 2.0, bar_h));
+    let full = c.bank_full.as_secs_f32().max(0.001);
+    let band = |frac: f32, color: Color32| {
+        if frac > 0.0 {
+            p.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * frac.clamp(0.0, 1.0), bar_h)), CornerRadius::same(2), color);
+        }
+    };
+    p.rect_filled(track, CornerRadius::same(2), Color32::from_rgba_unmultiplied(0xd6, 0x1c, 0x1c, 70));
+    band(t.bank_was.as_secs_f32() / full, RED);
+    band(t.bank_left.as_secs_f32() / full, if t.in_bank() { hot } else { LEGAL });
 }
 
 fn ponds(p: &Painter, lay: &Layout, g: &GameState) {

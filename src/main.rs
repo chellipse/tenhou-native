@@ -1,3 +1,4 @@
+mod clock;
 mod game;
 mod hand;
 mod keys;
