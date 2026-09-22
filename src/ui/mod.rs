@@ -7,6 +7,7 @@ pub mod face;
 use crate::game::{GameState, PendingKind, Phase};
 use crate::hand;
 use crate::meld::MeldKind;
+use crate::names;
 use crate::score;
 use crate::tile::counts;
 use face::TileStyle;
@@ -14,7 +15,7 @@ use crate::keys::{Action, Keymap};
 use crate::net::{self, Link, NetEvent};
 use crate::protocol::{ClientMsg, ServerMsg, gametype, offer};
 use crate::tile::Tile;
-use egui::{Align2, Color32, FontId, Rect, pos2, vec2};
+use egui::{Align2, Color32, Rect, pos2, vec2};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -30,6 +31,10 @@ pub struct Options {
     pub verbose: bool,
     pub tile_style: TileStyle,
     pub tilesheet: bool,
+    /// Multiplier on every label's font size.
+    pub text_scale: f32,
+    /// Show English in parentheses beside the Japanese.
+    pub gloss: bool,
     /// Scripted key presses for headless testing, see `KeyScript`.
     pub press: Option<String>,
 }
@@ -91,13 +96,13 @@ pub struct Preset {
 }
 
 pub const PRESETS: &[Preset] = &[
-    Preset { key: 1, label: "四麻 東風  一般 (喰断・赤あり)", lobby: 0, game_type: gametype::ONLINE },
-    Preset { key: 2, label: "四麻 東南  一般 (喰断・赤あり)", lobby: 0, game_type: gametype::ONLINE | gametype::HANCHAN },
+    Preset { key: 1, label: "四麻 東風  一般  喰断・赤あり", lobby: 0, game_type: gametype::ONLINE },
+    Preset { key: 2, label: "四麻 東南  一般  喰断・赤あり", lobby: 0, game_type: gametype::ONLINE | gametype::HANCHAN },
     Preset { key: 3, label: "四麻 東風  一般 速", lobby: 0, game_type: gametype::ONLINE | gametype::FAST },
     Preset { key: 4, label: "三麻 東風  一般", lobby: 0, game_type: gametype::ONLINE | gametype::SANMA },
     Preset { key: 5, label: "三麻 東南  一般", lobby: 0, game_type: gametype::ONLINE | gametype::SANMA | gametype::HANCHAN },
-    Preset { key: 7, label: "テスト対局  四麻 東風 (COM)", lobby: 0, game_type: gametype::FAST },
-    Preset { key: 8, label: "テスト対局  三麻 東風 (COM)", lobby: 0, game_type: gametype::SANMA },
+    Preset { key: 7, label: "テスト対局  四麻 東風  対COM", lobby: 0, game_type: gametype::FAST },
+    Preset { key: 8, label: "テスト対局  三麻 東風  対COM", lobby: 0, game_type: gametype::SANMA },
 ];
 
 /// One entry of the call menu: the message to send, what it would build, and what it costs us.
@@ -130,6 +135,8 @@ pub struct App {
     /// Previous selections, pushed on every narrowing so `u` can step back.
     sel_history: Vec<((usize, usize), bool)>,
     tile_style: TileStyle,
+    text_scale: f32,
+    gloss: bool,
     mode: Mode,
     log: Vec<String>,
     show_log: bool,
@@ -164,8 +171,12 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> App {
         install_fonts(&cc.egui_ctx);
         let link = open_link(&opts, cc.egui_ctx.clone());
+        draw::set_text_scale(opts.text_scale);
+        names::set_gloss(opts.gloss);
         App {
             tile_style: opts.tile_style,
+            text_scale: opts.text_scale,
+            gloss: opts.gloss,
             keys_script: opts.press.as_deref().map(KeyScript::parse),
             opts,
             keymap: Keymap::default(),
@@ -339,6 +350,17 @@ impl App {
                 Action::ToggleTileStyle => {
                     self.tile_style = self.tile_style.toggle();
                     self.status = format!("牌の表示: {}", self.tile_style.label());
+                }
+                Action::TextBigger | Action::TextSmaller => {
+                    let step = if a == Action::TextBigger { 0.1 } else { -0.1 };
+                    self.text_scale = (self.text_scale + step).clamp(0.6, 2.5);
+                    draw::set_text_scale(self.text_scale);
+                    self.status = format!("文字サイズ {:.0}%", self.text_scale * 100.0);
+                }
+                Action::ToggleGloss => {
+                    self.gloss = !self.gloss;
+                    names::set_gloss(self.gloss);
+                    self.status = if self.gloss { "英語併記: on".into() } else { "英語併記: off".into() };
                 }
                 Action::ToggleAutoPass => {
                     self.auto_pass = !self.auto_pass;
@@ -1004,28 +1026,24 @@ impl App {
         let p = ui.painter();
         let fs = 20.0;
         let mut y = rect.top() + rect.height() * 0.18;
-        p.text(pos2(rect.center().x, y), Align2::CENTER_CENTER, "天鳳", FontId::proportional(fs * 2.6), draw::TEXT);
+        draw::gt(p,pos2(rect.center().x, y), Align2::CENTER_CENTER, "天鳳", draw::fp(fs * 2.6), draw::TEXT);
         y += fs * 3.0;
         let who = if self.game.uname.is_empty() { self.opts.name.clone() } else { self.game.uname.clone() };
-        p.text(pos2(rect.center().x, y), Align2::CENTER_CENTER, format!("{who}   {}", self.status), FontId::proportional(fs * 0.9), draw::TEXT_DIM);
+        draw::gt(p,pos2(rect.center().x, y), Align2::CENTER_CENTER, format!("{who}   {}", self.status), draw::fp(fs * 0.9), draw::TEXT_DIM);
         y += fs * 2.2;
         for pr in PRESETS {
             let col = if self.queued.as_deref() == Some(pr.label) { draw::CURSOR } else { draw::TEXT };
-            p.text(pos2(rect.center().x - fs * 9.0, y), Align2::LEFT_CENTER, format!("[{}]  {}", pr.key, pr.label), FontId::proportional(fs), col);
+            draw::gt(p,pos2(rect.center().x - fs * 9.0, y), Align2::LEFT_CENTER, format!("[{}]  {}", pr.key, pr.label), draw::fp(fs), col);
             y += fs * 1.6;
         }
         if self.opts.replay.is_some() {
             y += fs;
-            p.text(pos2(rect.center().x, y), Align2::CENTER_CENTER, "リプレイモード: どれかを選ぶと記録が再生されます", FontId::proportional(fs * 0.8), draw::TEXT_DIM);
+            draw::gt(p,pos2(rect.center().x, y), Align2::CENTER_CENTER, "リプレイモード: どれかを選ぶと記録が再生されます", draw::fp(fs * 0.8), draw::TEXT_DIM);
         }
     }
 
     fn draw_help(&self, ui: &mut egui::Ui, rect: Rect) {
         let p = ui.painter();
-        let r = Rect::from_center_size(rect.center(), vec2(rect.width().min(620.0), rect.height().min(560.0)));
-        p.rect_filled(r, 10.0, Color32::from_rgba_unmultiplied(10, 25, 18, 240));
-        let fs = 17.0;
-        let mut y = r.top() + fs * 1.5;
         let rows: Vec<(String, &str)> = vec![
             (self.keymap.keys_for(Action::Left) + " / " + &self.keymap.keys_for(Action::Right), "手牌の選択を移動"),
             (self.keymap.keys_for(Action::SplitLeft) + " / " + &self.keymap.keys_for(Action::SplitRight), "選択を左半分 / 右半分に絞る"),
@@ -1034,6 +1052,8 @@ impl App {
             (self.keymap.keys_for(Action::SelectDrawn), "ツモ牌を選択"),
             (self.keymap.keys_for(Action::Confirm), "選択牌を捨てる / 決定 (絞り切る前に2回でツモ切り)"),
             (self.keymap.keys_for(Action::ToggleTileStyle), "牌の絵柄を切替 (伝統 / 数字)"),
+            (self.keymap.keys_for(Action::TextBigger) + " / " + &self.keymap.keys_for(Action::TextSmaller), "文字を大きく / 文字を小さく"),
+            (self.keymap.keys_for(Action::ToggleGloss), "英語併記 切替"),
             (self.keymap.keys_for(Action::Tsumogiri), "ツモ切り"),
             (self.keymap.keys_for(Action::Riichi), "リーチ (選択モード切替)"),
             (self.keymap.keys_for(Action::Tsumo), "ツモ和了"),
@@ -1055,11 +1075,26 @@ impl App {
             (self.keymap.keys_for(Action::Help), "このヘルプ"),
             (self.keymap.keys_for(Action::Quit), "終了 (ロビー時)"),
         ];
-        p.text(pos2(r.center().x, y), Align2::CENTER_CENTER, "キー操作", FontId::proportional(fs * 1.4), draw::CURSOR);
-        y += fs * 2.0;
+        // shrink to fit the window, then size the box to whatever the rows actually need
+        let mut fs = 17.0 * draw::text_scale();
+        let need = fs * 3.5 + rows.len() as f32 * fs * 1.35;
+        let room = rect.height() - 24.0;
+        if need > room {
+            fs *= room / need;
+        }
+        let (kf, wf) = (egui::FontId::monospace(fs), egui::FontId::proportional(fs));
+        let width = |s: String, f: &egui::FontId| p.layout_no_wrap(s, f.clone(), draw::TEXT).size().x;
+        let keys_w = rows.iter().map(|(k, _)| width(k.clone(), &kf)).fold(0.0f32, f32::max);
+        let what_w = rows.iter().map(|(_, w)| width(names::g(w), &wf)).fold(0.0f32, f32::max);
+        let size = vec2((keys_w + what_w + fs * 3.0).min(rect.width() - 24.0), fs * 3.0 + rows.len() as f32 * fs * 1.35);
+        let r = Rect::from_center_size(rect.center(), size);
+        p.rect_filled(r, 10.0, Color32::from_rgba_unmultiplied(10, 25, 18, 240));
+        let mut y = r.top() + fs * 1.3;
+        draw::gt(p, pos2(r.center().x, y), Align2::CENTER_CENTER, "キー操作", egui::FontId::proportional(fs * 1.25), draw::CURSOR);
+        y += fs * 1.9;
         for (keys, what) in rows {
-            p.text(pos2(r.left() + fs * 1.5, y), Align2::LEFT_CENTER, keys, FontId::monospace(fs), draw::TEXT);
-            p.text(pos2(r.left() + fs * 10.0, y), Align2::LEFT_CENTER, what, FontId::proportional(fs), draw::TEXT_DIM);
+            draw::gt(p, pos2(r.left() + fs, y), Align2::LEFT_CENTER, keys, kf.clone(), draw::TEXT);
+            draw::gt(p, pos2(r.left() + fs * 2.0 + keys_w, y), Align2::LEFT_CENTER, what, wf.clone(), draw::TEXT_DIM);
             y += fs * 1.35;
         }
     }
@@ -1120,7 +1155,7 @@ impl eframe::App for App {
 
         egui::Panel::bottom("hints").show(root, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(self.hint_line()).size(15.0));
+                ui.label(egui::RichText::new(names::g(&self.hint_line())).size(15.0 * draw::text_scale()));
             });
             ui.horizontal(|ui| {
                 let mut s = self.status.clone();
@@ -1144,7 +1179,7 @@ impl eframe::App for App {
                 if !autos.is_empty() {
                     s.push_str(&format!("   [{}]", autos.join(" ")));
                 }
-                ui.label(egui::RichText::new(s).size(13.0).color(Color32::from_gray(180)));
+                ui.label(egui::RichText::new(names::g(&s)).size(13.0 * draw::text_scale()).color(Color32::from_gray(180)));
             });
         });
 
@@ -1181,7 +1216,7 @@ impl eframe::App for App {
                             draw::result_overlay(ui.painter(), &lay, &self.game);
                         }
                         if self.game.phase == Phase::Starting {
-                            ui.painter().text(lay.center, Align2::CENTER_CENTER, "対局開始…", FontId::proportional(28.0), draw::TEXT);
+                            draw::gt(ui.painter(), lay.center, Align2::CENTER_CENTER, "対局開始…", draw::fp(28.0), draw::TEXT);
                         }
                     }
                 }

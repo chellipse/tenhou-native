@@ -31,6 +31,10 @@ pub enum Action {
     /// Undo the last narrowing of the selection.
     UndoSplit,
     ToggleTileStyle,
+    /// Text size, and the English glosses beside the Japanese.
+    TextBigger,
+    TextSmaller,
+    ToggleGloss,
     /// Auto toggles: pass on calls, tsumogiri after riichi, win automatically.
     ToggleAutoPass,
     ToggleAutoDiscard,
@@ -95,6 +99,12 @@ impl Default for Keymap {
             (Chord::plain(Key::U), UndoSplit),
             (Chord::plain(Key::V), ToggleTileStyle),
             (Chord::plain(Key::F2), ToggleTileStyle),
+            (Chord::plain(Key::Plus), TextBigger),
+            (Chord::shift(Key::Equals), TextBigger), // +
+            (Chord::plain(Key::Equals), TextBigger),
+            (Chord::plain(Key::Minus), TextSmaller),
+            (Chord::plain(Key::E), ToggleGloss),
+            (Chord::plain(Key::F3), ToggleGloss),
             (Chord::plain(Key::F5), ToggleAutoPass),
             (Chord::plain(Key::F6), ToggleAutoDiscard),
             (Chord::plain(Key::F7), ToggleAutoWin),

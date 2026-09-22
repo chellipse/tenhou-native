@@ -9,6 +9,7 @@ use crate::meld::{Meld, MeldKind};
 use crate::names;
 use crate::tile::{Tile, wind_glyph};
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const FELT: Color32 = Color32::from_rgb(0x1e, 0x5a, 0x3a);
 pub const FELT_DARK: Color32 = Color32::from_rgb(0x17, 0x47, 0x2e);
@@ -28,6 +29,50 @@ pub const CLAIM: Color32 = Color32::from_rgb(0xff, 0x8c, 0x3a);
 pub const TEXT: Color32 = Color32::from_rgb(0xf0, 0xf0, 0xea);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(0xb0, 0xc8, 0xb8);
 pub const PANEL: Color32 = Color32::from_rgba_premultiplied(8, 22, 15, 225);
+
+/// Text size multiplier, in per mille so it can live in an atomic. Every label on the
+/// table goes through `fp`/`fm`, so one setting moves all of them.
+static TEXT_SCALE: AtomicU32 = AtomicU32::new(1000);
+
+pub fn set_text_scale(scale: f32) {
+    TEXT_SCALE.store((scale.clamp(0.5, 3.0) * 1000.0) as u32, Ordering::Relaxed);
+}
+
+pub fn text_scale() -> f32 {
+    TEXT_SCALE.load(Ordering::Relaxed) as f32 / 1000.0
+}
+
+pub fn fp(size: f32) -> FontId {
+    FontId::proportional(size * text_scale())
+}
+
+pub fn fm(size: f32) -> FontId {
+    FontId::monospace(size * text_scale())
+}
+
+/// A font that will not overflow `max_w`, shrunk from `size` only as far as needed. The
+/// glossed text is what gets measured, since that is what will be drawn.
+fn fit(p: &Painter, s: &str, mut font: FontId, max_w: f32) -> FontId {
+    let w = p.layout_no_wrap(names::g(s), font.clone(), TEXT).size().x;
+    if w > max_w && w > 0.0 {
+        font.size *= max_w / w;
+    }
+    font
+}
+
+/// A small filled badge whose box is measured from the text, so it holds together at any
+/// text scale. The label is drawn as given, without the glossary.
+fn badge(p: &Painter, center: Pos2, label: &str, size: f32, bg: Color32) {
+    let galley = p.layout_no_wrap(label.to_string(), fp(size), TEXT);
+    let r = Rect::from_center_size(center, galley.size() + vec2(8.0, 4.0));
+    p.rect(r, CornerRadius::same(4), bg, Stroke::NONE, StrokeKind::Inside);
+    p.galley(r.center() - galley.size() * 0.5, galley, TEXT);
+}
+
+/// Draw a label, with the English glossary laid over it.
+pub fn gt(p: &Painter, pos: Pos2, anchor: Align2, text: impl ToString, font: FontId, color: Color32) -> Rect {
+    p.text(pos, anchor, names::g(&text.to_string()), font, color)
+}
 
 #[derive(Copy, Clone, Default)]
 pub struct TileOpts {
@@ -216,7 +261,9 @@ fn clock_box(p: &Painter, lay: &Layout, v: &View, c: &Clock, t: &Tick) {
     let big = lay.hand.y * 0.62;
     let bar_h = (lay.hand.y * 0.1).max(5.0);
     let pad = lay.gap * 0.6;
-    let w = lay.hand.x * 3.4;
+    // wide enough for the labels, which grow with the text scale and the glossary
+    let label = |s: &str| p.layout_no_wrap(names::g(s), fp(fs), TEXT).size().x;
+    let w = (lay.hand.x * 3.4).max(label("手番 0秒") + pad * 2.0).max(label("持ち時間") + label("00秒") + pad * 3.0);
     // big number, gap, turn bar + its label, bank label, bank bar
     let h = pad * 2.0 + big + fs * 0.9 + bar_h + fs * 0.35 + fs * 1.25 + fs * 1.2 + bar_h;
 
@@ -240,21 +287,21 @@ fn clock_box(p: &Painter, lay: &Layout, v: &View, c: &Clock, t: &Tick) {
     let mut y = r.top() + pad;
     if t.expired() {
         let over = t.over.as_secs();
-        p.text(
+        gt(p,
             pos2(r.center().x, y + big * 0.5),
             Align2::CENTER_CENTER,
             format!("+{over}"),
-            FontId::monospace(big * 0.8),
+            fm(big * 0.8),
             RED,
         );
         let note = if over >= DROP_WARN_SECS { "切断されます" } else { "時間切れ" };
-        p.text(pos2(r.center().x, y + big + fs * 0.4), Align2::CENTER_CENTER, note, FontId::proportional(fs), RED);
+        gt(p,pos2(r.center().x, y + big + fs * 0.4), Align2::CENTER_CENTER, note, fp(fs), RED);
     } else {
-        p.text(
+        gt(p,
             pos2(r.center().x, y + big * 0.5),
             Align2::CENTER_CENTER,
             t.shown.to_string(),
-            FontId::monospace(big),
+            fm(big),
             if t.in_bank() { hot } else { TEXT },
         );
     }
@@ -268,14 +315,14 @@ fn clock_box(p: &Painter, lay: &Layout, v: &View, c: &Clock, t: &Tick) {
         p.rect_filled(fill, CornerRadius::same(2), CURSOR);
     }
     y += bar_h + fs * 0.35;
-    p.text(pos2(r.left() + pad, y), Align2::LEFT_TOP, format!("手番 {}秒", c.base.as_secs()), FontId::proportional(fs), TEXT_DIM);
+    gt(p,pos2(r.left() + pad, y), Align2::LEFT_TOP, format!("手番 {}秒", c.base.as_secs()), fp(fs), TEXT_DIM);
     y += fs * 1.25;
 
     // bank, shared across the hand
     let secs = t.bank_left.as_secs();
     let label = if t.in_bank() { hot } else { TEXT_DIM };
-    p.text(pos2(r.left() + pad, y), Align2::LEFT_TOP, "持ち時間", FontId::proportional(fs), label);
-    p.text(pos2(r.right() - pad, y), Align2::RIGHT_TOP, format!("{secs}秒"), FontId::proportional(fs), label);
+    gt(p,pos2(r.left() + pad, y), Align2::LEFT_TOP, "持ち時間", fp(fs), label);
+    gt(p,pos2(r.right() - pad, y), Align2::RIGHT_TOP, format!("{secs}秒"), fp(fs), label);
     y += fs * 1.2;
     // Three bands: what is left, what this decision is eating, what earlier turns took.
     let track = Rect::from_min_size(pos2(r.left() + pad, y), vec2(w - pad * 2.0, bar_h));
@@ -345,10 +392,11 @@ fn center_box(p: &Painter, lay: &Layout, g: &GameState) {
         return;
     }
     let at = |f: f32| cb.top() + cb.height() * f;
+    let room = cb.width() - fs;
     let title = format!("{}{}局  {}本場", wind_glyph(g.round_wind()), g.kyoku(), g.honba);
-    p.text(pos2(cb.center().x, at(0.24)), Align2::CENTER_CENTER, title, FontId::proportional(fs), TEXT);
+    gt(p,pos2(cb.center().x, at(0.24)), Align2::CENTER_CENTER, &title, fit(p, &title, fp(fs), room), TEXT);
     let sub = format!("残 {}   供託 {}", g.wall_remaining.max(0), g.riichi_sticks);
-    p.text(pos2(cb.center().x, at(0.36)), Align2::CENTER_CENTER, sub, FontId::proportional(fs * 0.85), TEXT_DIM);
+    gt(p,pos2(cb.center().x, at(0.36)), Align2::CENTER_CENTER, &sub, fit(p, &sub, fp(fs * 0.85), room), TEXT_DIM);
 
     // dead wall: seven stacks, indicators revealed on stacks 3..7
     let s = lay.small * 0.9;
@@ -381,13 +429,14 @@ fn center_box(p: &Painter, lay: &Layout, g: &GameState) {
         };
         let s = format!("{wind} {}  {extra}", pl.score);
         let col = if pl.riichi { CURSOR } else { TEXT };
+        // the two side seats sit on their own rows: glossed labels are too wide to share one
         let (pos, align) = match seat {
             0 => (pos2(cb.center().x, at(0.91)), Align2::CENTER_CENTER),
-            1 => (pos2(cb.right() - fs * 0.4, at(0.50)), Align2::RIGHT_CENTER),
+            1 => (pos2(cb.right() - fs * 0.4, at(0.45)), Align2::RIGHT_CENTER),
             2 => (pos2(cb.center().x, at(0.09)), Align2::CENTER_CENTER),
-            _ => (pos2(cb.left() + fs * 0.4, at(0.50)), Align2::LEFT_CENTER),
+            _ => (pos2(cb.left() + fs * 0.4, at(0.57)), Align2::LEFT_CENTER),
         };
-        p.text(pos, align, s, FontId::proportional(fs * 0.85), col);
+        gt(p,pos, align, &s, fit(p, &s, fp(fs * 0.85), room), col);
     }
 }
 
@@ -432,7 +481,7 @@ fn seats(p: &Painter, lay: &Layout, g: &GameState) {
         let turn = g.turn == Some(seat) && g.phase == Phase::Playing;
         let col = if turn { CURSOR } else { TEXT };
         let label = if turn { format!("▶ {label}") } else { label };
-        p.text(pos, align, label, FontId::proportional(fs), col);
+        gt(p,pos, align, label, fp(fs), col);
     }
 }
 
@@ -459,9 +508,9 @@ fn our_hand(p: &Painter, lay: &Layout, v: &View) {
         }
         let fs = (lay.hand.y * 0.26).max(12.0);
         let ly = band.top() - fs * 0.75;
-        p.text(pos2((a.left() + m.left()) / 2.0, ly), Align2::CENTER_CENTER, v.split_labels.0, FontId::monospace(fs), CURSOR);
-        p.text(pos2((m.left() + b.right()) / 2.0, ly), Align2::CENTER_CENTER, v.split_labels.1, FontId::monospace(fs), CURSOR);
-        p.text(pos2(x, top - fs * 0.5), Align2::CENTER_CENTER, "▼", FontId::proportional(fs * 0.8), CURSOR);
+        gt(p,pos2((a.left() + m.left()) / 2.0, ly), Align2::CENTER_CENTER, v.split_labels.0, fm(fs), CURSOR);
+        gt(p,pos2((m.left() + b.right()) / 2.0, ly), Align2::CENTER_CENTER, v.split_labels.1, fm(fs), CURSOR);
+        gt(p,pos2(x, top - fs * 0.5), Align2::CENTER_CENTER, "▼", fp(fs * 0.8), CURSOR);
     }
     let dora: Vec<u8> = g.dora_indicators.iter().map(|t| next_kind(t.kind())).collect();
     let draw_one = |i: usize, t: Tile, selected: bool, raise: f32| {
@@ -493,9 +542,8 @@ fn our_hand(p: &Painter, lay: &Layout, v: &View) {
             _ => None,
         };
         if let Some(label) = label {
-            let badge = Rect::from_center_size(pos2(r.center().x, r.top() - lay.gap * 1.5), vec2(lay.hand.x * 0.9, lay.hand.y * 0.26));
-            p.rect(badge, CornerRadius::same(4), RED, Stroke::NONE, StrokeKind::Inside);
-            p.text(badge.center(), Align2::CENTER_CENTER, label, FontId::proportional(badge.height() * 0.75), TEXT);
+            // no room over a single tile for the English; the hint line carries that
+            badge(p, pos2(r.center().x, r.top() - lay.gap * 1.5), label, lay.hand.y * 0.2, RED);
         }
     };
     for (i, t) in g.hand.iter().enumerate() {
@@ -522,9 +570,11 @@ fn furiten_badge(p: &Painter, lay: &Layout, v: &View) {
         return;
     }
     let r0 = lay.hand_tile_rect(0, v.game.hand.len());
-    let badge = Rect::from_min_size(pos2(r0.left() - lay.hand.x * 1.9, r0.center().y - lay.hand.y * 0.22), vec2(lay.hand.x * 1.6, lay.hand.y * 0.44));
-    p.rect(badge, CornerRadius::same(6), RED, Stroke::new(2.0, TEXT), StrokeKind::Inside);
-    p.text(badge.center(), Align2::CENTER_CENTER, "振聴", FontId::proportional(badge.height() * 0.62), TEXT);
+    let galley = p.layout_no_wrap(names::g("振聴"), fp(lay.hand.y * 0.28), TEXT);
+    let size = galley.size() + vec2(lay.gap, lay.gap * 0.6);
+    let r = Rect::from_min_size(pos2(r0.left() - size.x - lay.gap, r0.center().y - size.y * 0.5), size);
+    p.rect(r, CornerRadius::same(6), RED, Stroke::new(2.0, TEXT), StrokeKind::Inside);
+    p.galley(r.center() - galley.size() * 0.5, galley, TEXT);
 }
 
 /// Draw a meld in a frame at local (x, y); returns the local width used.
@@ -594,15 +644,30 @@ fn info_panel(p: &Painter, lay: &Layout, info: &Info) {
     if info.title.is_empty() && info.lines.is_empty() {
         return;
     }
-    let fs = 15.0;
-    let w = lay.panel_width;
+    // fs is the on-screen size here, so this function sets its own fonts rather than
+    // going through fp(), which would scale twice.
+    let fs = 15.0 * text_scale();
+    let body = FontId::monospace(fs * 0.9);
     let n_lines = info.lines.len() as f32 + if info.waits.is_empty() { 0.0 } else { 1.0 };
     let h = fs * 2.2 + n_lines * fs * 1.45 + if info.waits.is_empty() { 0.0 } else { lay.small.y + fs * 1.6 } + fs;
+    // grow to whatever the glossed lines need, up to half the table
+    let mut w = lay.panel_width;
+    let mut fits = |s: String, font: FontId, pad: f32| w = w.max(p.layout_no_wrap(s, font, TEXT).size().x + pad);
+    fits(names::g(&info.title), FontId::proportional(fs * 1.15), fs * 2.0);
+    for (line, _) in &info.lines {
+        fits(names::g(line), body.clone(), fs * 2.0);
+    }
+    for wi in &info.waits {
+        fits(names::g(&wi.summary), body.clone(), fs * 5.0);
+    }
+    let w = w.min(lay.rect.width() * 0.56);
+    let room = w - fs * 2.0;
     let r = Rect::from_min_size(pos2(lay.rect.right() - w - lay.gap, lay.rect.top() + lay.gap), vec2(w, h));
     p.rect(r, CornerRadius::same(8), PANEL, Stroke::new(1.0, Color32::from_white_alpha(30)), StrokeKind::Inside);
     let x = r.left() + fs;
     let mut y = r.top() + fs * 1.2;
-    p.text(pos2(x, y), Align2::LEFT_CENTER, &info.title, FontId::proportional(fs * 1.15), info.title_color.unwrap_or(CURSOR));
+    let title_font = fit(p, &info.title, FontId::proportional(fs * 1.15), room);
+    gt(p,pos2(x, y), Align2::LEFT_CENTER, &info.title, title_font, info.title_color.unwrap_or(CURSOR));
     y += fs * 1.7;
     if !info.waits.is_empty() {
         let mut wx = x;
@@ -610,19 +675,20 @@ fn info_panel(p: &Painter, lay: &Layout, info: &Info) {
         for wi in &info.waits {
             let t = Tile(wi.kind * 4 + 1);
             tile(p, Rect::from_min_size(pos2(wx, y - sz.y * 0.1), sz), Some(t), lay.style, TileOpts::default());
-            p.text(pos2(wx + sz.x / 2.0, y + sz.y + fs * 0.6), Align2::CENTER_CENTER, format!("{}枚", wi.remaining), FontId::proportional(fs * 0.85), TEXT_DIM);
+            gt(p,pos2(wx + sz.x / 2.0, y + sz.y + fs * 0.6), Align2::CENTER_CENTER, format!("{}枚", wi.remaining), FontId::proportional(fs * 0.85), TEXT_DIM);
             wx += sz.x + 8.0;
         }
         y += sz.y + fs * 1.6;
         for wi in &info.waits {
             if !wi.summary.is_empty() {
-                p.text(pos2(x, y), Align2::LEFT_CENTER, format!("{}  {}", crate::tile::short_of_kind(wi.kind, false), wi.summary), FontId::monospace(fs * 0.9), TEXT);
+                let line = format!("{}  {}", crate::tile::short_of_kind(wi.kind, false), wi.summary);
+                gt(p,pos2(x, y), Align2::LEFT_CENTER, &line, fit(p, &line, body.clone(), room), TEXT);
                 y += fs * 1.45;
             }
         }
     }
     for (line, col) in &info.lines {
-        p.text(pos2(x, y), Align2::LEFT_CENTER, line, FontId::monospace(fs * 0.9), *col);
+        gt(p,pos2(x, y), Align2::LEFT_CENTER, line, fit(p, line, body.clone(), room), *col);
         y += fs * 1.45;
     }
 }
@@ -633,10 +699,12 @@ pub fn menu(p: &Painter, lay: &Layout, title: &str, rows: &[MeldRow], cursor: us
     let fs = (lay.hand.y * 0.28).clamp(13.0, 19.0);
     let ts = lay.small;
     let row_h = (ts.y + fs * 0.7).max(fs * 2.0);
-    let label_w = fs * 3.6;
+    // measure the glossed text: "チー (chi)" is a good deal wider than "チー"
+    let text_w = |s: String, size: f32| p.layout_no_wrap(names::g(&s), fp(size), TEXT).size().x;
+    let label_w = rows.iter().enumerate().map(|(i, r)| text_w(format!("{}  {}", i + 1, r.label), fs)).fold(fs * 3.6, f32::max) + fs * 0.6;
     let tiles_w = ts.x * 4.0 + ts.y + 14.0;
-    let note_w = rows.iter().map(|r| r.note.chars().count()).max().unwrap_or(0) as f32 * fs * 0.62 + fs;
-    let w = fs * 2.0 + label_w + tiles_w + note_w;
+    let note_w = rows.iter().map(|r| text_w(r.note.clone(), fs * 0.9)).fold(0.0f32, f32::max) + fs;
+    let w = (fs * 2.0 + label_w + tiles_w + note_w).max(text_w(title.to_string(), fs * 1.1) + fs * 2.0);
     let h = fs * 2.4 + rows.len() as f32 * row_h + fs * 0.8;
     // sit above the hand, tucked to its left so the centre box stays readable
     let hand = lay.hand_tile_rect(0, hand_len);
@@ -645,7 +713,7 @@ pub fn menu(p: &Painter, lay: &Layout, title: &str, rows: &[MeldRow], cursor: us
     let left = if room >= w { (hand.left() - lay.gap - w).max(lay.rect.left() + margin) } else { lay.center.x - w / 2.0 };
     let r = Rect::from_min_size(pos2(left, hand.top() - lay.gap * 1.4 - h), vec2(w, h));
     p.rect(r, CornerRadius::same(8), PANEL, Stroke::new(1.5, CURSOR), StrokeKind::Inside);
-    p.text(pos2(r.left() + fs, r.top() + fs * 1.1), Align2::LEFT_CENTER, title, FontId::proportional(fs * 1.1), CURSOR);
+    gt(p,pos2(r.left() + fs, r.top() + fs * 1.1), Align2::LEFT_CENTER, title, fp(fs * 1.1), CURSOR);
 
     let mut y = r.top() + fs * 2.4 + row_h / 2.0;
     for (i, row) in rows.iter().enumerate() {
@@ -655,7 +723,7 @@ pub fn menu(p: &Painter, lay: &Layout, title: &str, rows: &[MeldRow], cursor: us
             p.rect_filled(band, 5.0, Color32::from_rgba_unmultiplied(0xff, 0xd7, 0x3a, 45));
         }
         let col = if hot { CURSOR } else { TEXT };
-        p.text(pos2(r.left() + fs, y), Align2::LEFT_CENTER, format!("{}  {}", i + 1, row.label), FontId::proportional(fs), col);
+        gt(p,pos2(r.left() + fs, y), Align2::LEFT_CENTER, format!("{}  {}", i + 1, row.label), fp(fs), col);
         let mut x = r.left() + fs + label_w;
         let top = y - ts.y / 2.0;
         for (t, called) in &row.tiles {
@@ -669,7 +737,7 @@ pub fn menu(p: &Painter, lay: &Layout, title: &str, rows: &[MeldRow], cursor: us
             x += rect.width() + 2.0;
         }
         if !row.note.is_empty() {
-            p.text(pos2(r.right() - fs, y), Align2::RIGHT_CENTER, &row.note, FontId::proportional(fs * 0.9), if hot { TEXT } else { TEXT_DIM });
+            gt(p,pos2(r.right() - fs, y), Align2::RIGHT_CENTER, &row.note, fp(fs * 0.9), if hot { TEXT } else { TEXT_DIM });
         }
         y += row_h;
     }
@@ -678,7 +746,8 @@ pub fn menu(p: &Painter, lay: &Layout, title: &str, rows: &[MeldRow], cursor: us
 /// Round result overlay.
 pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
     let Some(res) = &g.last_result else { return };
-    let fs = 18.0;
+    // on-screen size: this function lays itself out in fs units, so it sets fonts directly
+    let fs = 18.0 * text_scale();
     let players = g.player_count as f32;
     // size the box to its content
     let body = match res {
@@ -689,22 +758,23 @@ pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
         }
     };
     let fin = if g.final_scores.is_some() { fs * 0.5 + fs * 1.2 * 1.4 + players * fs * 1.4 + fs * 0.3 + fs * 0.85 * 1.4 } else { 0.0 };
-    let w = (lay.rect.width() * 0.7).min(760.0);
+    let w = (lay.rect.width() * 0.8).min(760.0 * text_scale());
     let h = (body + fin + fs * 4.2).min(lay.rect.height() * 0.9);
     let r = Rect::from_center_size(lay.rect.center(), vec2(w, h));
     p.rect(r, CornerRadius::same(10), Color32::from_rgba_unmultiplied(12, 30, 20, 235), Stroke::new(1.5, CURSOR), StrokeKind::Inside);
     let mut y = r.top() + fs * 1.4;
     let line = |p: &Painter, y: &mut f32, s: String, col: Color32, size: f32| {
-        p.text(pos2(r.left() + fs, *y), Align2::LEFT_CENTER, s, FontId::proportional(size), col);
+        let font = fit(p, &s, FontId::proportional(size), w - fs * 2.0);
+        gt(p,pos2(r.left() + fs, *y), Align2::LEFT_CENTER, s, font, col);
         *y += size * 1.4;
     };
     let score_row = |p: &Painter, y: &mut f32, name: String, score: i32, delta: i32, note: &str| {
         let col = if delta > 0 { LEGAL } else if delta < 0 { CLAIM } else { TEXT };
         let x = r.left() + fs;
-        p.text(pos2(x, *y), Align2::LEFT_CENTER, name, FontId::proportional(fs), col);
-        p.text(pos2(x + fs * 14.0, *y), Align2::RIGHT_CENTER, score.to_string(), FontId::monospace(fs), col);
-        p.text(pos2(x + fs * 19.0, *y), Align2::RIGHT_CENTER, format!("{delta:+}"), FontId::monospace(fs), col);
-        p.text(pos2(x + fs * 20.0, *y), Align2::LEFT_CENTER, note, FontId::proportional(fs), col);
+        gt(p,pos2(x, *y), Align2::LEFT_CENTER, name, FontId::proportional(fs), col);
+        gt(p,pos2(x + fs * 14.0, *y), Align2::RIGHT_CENTER, score.to_string(), FontId::monospace(fs), col);
+        gt(p,pos2(x + fs * 19.0, *y), Align2::RIGHT_CENTER, format!("{delta:+}"), FontId::monospace(fs), col);
+        gt(p,pos2(x + fs * 20.0, *y), Align2::LEFT_CENTER, note, FontId::proportional(fs), col);
         *y += fs * 1.4;
     };
     let name = |seat: u8| -> String {
@@ -785,9 +855,9 @@ pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
         order.sort_by(|a, b| b.1.1.partial_cmp(&a.1.1).unwrap_or(std::cmp::Ordering::Equal));
         for (rank, (seat, (score, uma))) in order.iter().enumerate() {
             let x = r.left() + fs;
-            p.text(pos2(x, y), Align2::LEFT_CENTER, format!("{}位  {}", rank + 1, name(*seat as u8)), FontId::proportional(fs), TEXT);
-            p.text(pos2(x + fs * 14.0, y), Align2::RIGHT_CENTER, (score * 100).to_string(), FontId::monospace(fs), TEXT);
-            p.text(pos2(x + fs * 19.0, y), Align2::RIGHT_CENTER, format!("{uma:+.1}"), FontId::monospace(fs), if *uma >= 0.0 { LEGAL } else { CLAIM });
+            gt(p,pos2(x, y), Align2::LEFT_CENTER, format!("{}位  {}", rank + 1, name(*seat as u8)), FontId::proportional(fs), TEXT);
+            gt(p,pos2(x + fs * 14.0, y), Align2::RIGHT_CENTER, (score * 100).to_string(), FontId::monospace(fs), TEXT);
+            gt(p,pos2(x + fs * 19.0, y), Align2::RIGHT_CENTER, format!("{uma:+.1}"), FontId::monospace(fs), if *uma >= 0.0 { LEGAL } else { CLAIM });
             y += fs * 1.4;
         }
         if let Some(url) = g.log_url() {
@@ -795,7 +865,7 @@ pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
             line(p, &mut y, format!("牌譜: {url}"), TEXT_DIM, fs * 0.85);
         }
     }
-    p.text(
+    gt(p,
         pos2(r.center().x, r.bottom() - fs),
         Align2::CENTER_CENTER,
         if g.phase == Phase::GameOver { "Enter: ロビーへ   y: 牌譜URLをコピー" } else { "Enter: 次局へ" },

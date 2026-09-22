@@ -14,6 +14,11 @@ cargo run -- --replay fixtures/testplay-4p-tonpuu.log  # replay a recorded game 
 
 Needs a CJK font. Noto Sans CJK is found through `fc-match`; override with `MAHJONG_FONT=/path/to/font.ttf`.
 
+The table is labelled in Japanese, as the game is, with an English gloss in parentheses after
+every term it knows — 振聴 (furiten), 東1局 (east 1), 平和 (pinfu), 持ち時間 (bank). Turn them
+off with `e` once they stop being useful, or start without them via `--no-english`. All text
+scales together with `+` / `-`, or `--text-scale 1.6` to start larger.
+
 ## Keys
 
 Two ways to pick a discard. Move a cursor with `h`/`l`, or narrow the whole hand by halves:
@@ -43,6 +48,8 @@ holds several tiles discards the tile you just drew.
 | `h` `l` `j` `k` + `Enter`, or `1`-`9` | pick an entry in a menu, or a table in the lobby |
 | `Enter` | continue after a round result |
 | `v` `F2` | switch tile artwork between traditional faces and numerals (`--tiles` sets the default) |
+| `+` `-` | bigger / smaller text (`--text-scale` sets the default) |
+| `e` `F3` | English glosses beside the Japanese, on or off (`--no-english` starts them off) |
 | `F5` `F6` `F7` | toggle auto-pass on calls / auto-tsumogiri after riichi / auto-win |
 | `y` | copy the game log URL (shown on the final result screen) |
 | `C-r` | reconnect; rejoins the running game when there is one |

@@ -60,6 +60,14 @@ struct Args {
     #[arg(long)]
     tilesheet: bool,
 
+    /// Multiplier on every label's font size. Adjust in-game with + / -.
+    #[arg(long, default_value_t = 1.25)]
+    text_scale: f32,
+
+    /// Drop the English glosses beside the Japanese terms (toggle in-game with e / F3).
+    #[arg(long)]
+    no_english: bool,
+
     /// Timed synthetic key presses for testing, e.g. "1500:c,2200:2".
     #[arg(long)]
     press: Option<String>,
@@ -81,6 +89,8 @@ fn main() -> eframe::Result {
         verbose: args.verbose,
         tile_style: if args.tiles.starts_with('m') { ui::face::TileStyle::Modern } else { ui::face::TileStyle::Traditional },
         tilesheet: args.tilesheet,
+        text_scale: args.text_scale,
+        gloss: !args.no_english,
         press: args.press,
     };
     let native = eframe::NativeOptions {
