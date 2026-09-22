@@ -119,10 +119,20 @@ pub const LOCAL_PRESETS: &[Preset] = &[
     Preset { key: 2, label: "ローカル対戦  四麻 東南  対COM", lobby: 0, game_type: gametype::HANCHAN },
 ];
 
-/// One entry of the call menu: the message to send, what it would build, and what it costs us.
+/// What choosing a menu entry does.
+#[derive(Clone, Debug)]
+pub enum Pick {
+    Send(ClientMsg),
+    /// Go on to choose the riichi discard, as `r` does.
+    Riichi,
+    /// Let the tile go by.
+    Pass,
+}
+
+/// One entry of the call menu: what choosing it does, what it would build, and what it costs us.
 #[derive(Clone, Debug)]
 pub struct MenuOption {
-    pub msg: ClientMsg,
+    pub pick: Pick,
     pub row: draw::MeldRow,
     /// Tiles from our hand the call would use.
     pub consumed: Vec<Tile>,
@@ -249,6 +259,20 @@ impl App {
         self.game.pending = None;
         self.mode = Mode::Normal;
         self.confirm_armed = false;
+    }
+
+    fn pick(&mut self, pick: Pick) {
+        match pick {
+            Pick::Send(msg) => self.act(msg),
+            Pick::Riichi => {
+                self.mode = Mode::Normal;
+                self.begin_riichi();
+            }
+            Pick::Pass => {
+                self.game.note_pass();
+                self.act(ClientMsg::Pass);
+            }
+        }
     }
 
     /// Reset the selection for a new decision: the whole hand, ready to be narrowed with j/k.
@@ -395,7 +419,8 @@ impl App {
                     self.auto_win = !self.auto_win;
                     self.status = format!("自動和了: {}", on_off(self.auto_win));
                 }
-                Action::CopyLog => {
+                // the log only exists once the game is over, when there is nothing left to accept
+                Action::Accept if self.game.phase != Phase::Playing => {
                     if let Some(url) = self.game.log_url() {
                         ctx.copy_text(url.clone());
                         self.status = format!("コピーしました: {url}");
@@ -428,18 +453,18 @@ impl App {
             match a {
                 Action::Choice(i) => {
                     if let Some(o) = options.get(i as usize - 1) {
-                        let msg = o.msg.clone();
-                        self.act(msg);
+                        let pick = o.pick.clone();
+                        self.pick(pick);
                     }
                 }
-                Action::Confirm => {
+                Action::Confirm | Action::Accept => {
                     if let Some(o) = options.get(*cursor) {
-                        let msg = o.msg.clone();
-                        self.act(msg);
+                        let pick = o.pick.clone();
+                        self.pick(pick);
                     }
                 }
-                Action::Left | Action::SplitLeft => *cursor = cursor.saturating_sub(1),
-                Action::Right | Action::SplitRight => *cursor = (*cursor + 1).min(n.saturating_sub(1)),
+                Action::Left | Action::Up | Action::SplitLeft => *cursor = cursor.saturating_sub(1),
+                Action::Right | Action::Down | Action::SplitRight => *cursor = (*cursor + 1).min(n.saturating_sub(1)),
                 Action::First => *cursor = 0,
                 Action::Last => *cursor = n.saturating_sub(1),
                 Action::Cancel => self.mode = Mode::Normal,
@@ -617,15 +642,12 @@ impl App {
                 if riichi_mode {
                     self.mode = Mode::Normal;
                 } else {
-                    self.legal_cache = self.game.riichi_discards();
-                    self.mode = Mode::RiichiSelect;
-                    if let Some(first) = self.legal_cache.first().copied() {
-                        if !self.selected_tile().map(|t| self.legal_cache.iter().any(|l| l.kind() == t.kind())).unwrap_or(false) {
-                            let i = self.game.hand.iter().position(|t| t.kind() == first.kind()).unwrap_or(max);
-                            self.set_cursor(i);
-                        }
-                    }
+                    self.begin_riichi();
                 }
+            }
+            Action::Accept => {
+                let options = self.turn_menu(offers);
+                self.offer_menu("選ぶ", options);
             }
             Action::Cancel => {
                 if riichi_mode {
@@ -649,6 +671,49 @@ impl App {
         }
     }
 
+    /// Mark the tiles that keep tenpai and put the cursor on one, so the next discard declares.
+    fn begin_riichi(&mut self) {
+        self.legal_cache = self.game.riichi_discards();
+        self.mode = Mode::RiichiSelect;
+        if let Some(first) = self.legal_cache.first().copied()
+            && !self.selected_tile().map(|t| self.legal_cache.iter().any(|l| l.kind() == t.kind())).unwrap_or(false)
+        {
+            let n = self.game.hand.len();
+            let max = if self.game.drawn.is_some() { n } else { n.saturating_sub(1) };
+            let i = self.game.hand.iter().position(|t| t.kind() == first.kind()).unwrap_or(max);
+            self.set_cursor(i);
+        }
+    }
+
+    /// Everything we could declare on our own turn besides a discard: tsumo, riichi, kans,
+    /// the nine-terminal abort, a north.
+    fn turn_menu(&self, offers: u8) -> Vec<MenuOption> {
+        let mut v = Vec::new();
+        let plain = |label: &str, pick: Pick, tiles: Vec<Tile>, note: &str| MenuOption {
+            pick,
+            row: draw::MeldRow { label: label.into(), tiles: tiles.into_iter().map(|t| (t, false)).collect(), note: note.into() },
+            consumed: Vec::new(),
+        };
+        if offers & offer::TSUMO != 0 {
+            v.push(plain("ツモ", Pick::Send(ClientMsg::Tsumo), self.game.drawn.into_iter().collect(), "→ 和了"));
+        }
+        if offers & offer::RIICHI != 0 {
+            v.push(plain("リーチ", Pick::Riichi, Vec::new(), "→ 捨て牌を選ぶ"));
+        }
+        if offers & offer::KAN != 0 {
+            v.extend(self.kan_menu());
+        }
+        if offers & offer::KYUUSHU != 0 {
+            v.push(plain("九種九牌", Pick::Send(ClientMsg::Kyuushu), Vec::new(), "→ 流局"));
+        }
+        if offers & offer::NUKI != 0
+            && let Some(t) = self.game.all_tiles().into_iter().find(|t| t.kind() == 30)
+        {
+            v.push(plain("北抜き", Pick::Send(ClientMsg::Nuki { hai: t }), vec![t], ""));
+        }
+        v
+    }
+
     /// Build a menu entry: the meld it forms (claimed tile marked), and the shanten it leaves.
     fn meld_option(&self, label: &str, msg: ClientMsg, called: Option<Tile>, consumed: Vec<Tile>, extra: &[Tile], new_meld: bool) -> MenuOption {
         let mut tiles: Vec<(Tile, bool)> = consumed.iter().map(|t| (*t, false)).collect();
@@ -658,7 +723,7 @@ impl App {
         }
         tiles.sort_by_key(|(t, _)| (t.kind(), !t.is_red()));
         let note = self.after_call_note(&consumed, new_meld);
-        MenuOption { msg, row: draw::MeldRow { label: label.to_string(), tiles, note }, consumed }
+        MenuOption { pick: Pick::Send(msg), row: draw::MeldRow { label: label.to_string(), tiles, note }, consumed }
     }
 
     /// What our hand looks like after giving up `consumed` and gaining a meld.
@@ -745,9 +810,13 @@ impl App {
                 self.game.note_pass();
                 self.act(ClientMsg::Pass);
             }
-            // Enter accepts: directly when there is one thing to do, otherwise through a menu
-            Action::Confirm => {
-                let options = self.claim_menu(tile, offers);
+            // Enter and y accept: directly when there is one thing to do, otherwise through a
+            // menu of every choice, letting the tile go included
+            Action::Confirm | Action::Accept => {
+                let mut options = self.claim_menu(tile, offers);
+                if options.len() > 1 {
+                    options.push(MenuOption { pick: Pick::Pass, row: draw::MeldRow { label: "スルー".into(), ..Default::default() }, consumed: Vec::new() });
+                }
                 self.offer_menu("鳴く", options);
             }
             Action::Ron if offers & offer::RON != 0 => self.act(ClientMsg::Ron),
@@ -768,11 +837,80 @@ impl App {
         match options.len() {
             0 => self.status = format!("{title}: 選択肢なし"),
             1 => {
-                let msg = options[0].msg.clone();
-                self.act(msg);
+                let pick = options[0].pick.clone();
+                self.pick(pick);
             }
             _ => self.mode = Mode::Menu { title: title.to_string(), options, cursor: 0 },
         }
+    }
+
+    /// The buttons above the hand: each thing on offer with its own key, `y` on the one it
+    /// would take, or on a 選ぶ button of its own when there is more than one to take.
+    fn offer_buttons(&self) -> Vec<draw::OfferButton> {
+        let Some(p) = &self.game.pending else { return Vec::new() };
+        if matches!(self.mode, Mode::Menu { .. }) || self.game.phase != Phase::Playing {
+            return Vec::new();
+        }
+        let k = |a: Action| self.keymap.keys_for(a);
+        let button = |label: &'static str, keys: String| draw::OfferButton { label, keys, win: false, active: false, quiet: false };
+        let o = p.offers;
+        let mut v = Vec::new();
+        let takes = match p.kind {
+            PendingKind::OurTurn { .. } => {
+                if o & offer::TSUMO != 0 {
+                    v.push(draw::OfferButton { win: true, ..button("ツモ", k(Action::Tsumo)) });
+                }
+                if o & offer::RIICHI != 0 {
+                    v.push(draw::OfferButton { active: matches!(self.mode, Mode::RiichiSelect), ..button("リーチ", k(Action::Riichi)) });
+                }
+                if o & offer::KAN != 0 {
+                    v.push(button("カン", k(Action::Kan)));
+                }
+                if o & offer::KYUUSHU != 0 {
+                    v.push(button("九種九牌", k(Action::Kyuushu)));
+                }
+                if o & offer::NUKI != 0 {
+                    v.push(button("北抜き", k(Action::Nuki)));
+                }
+                self.turn_menu(o).len()
+            }
+            PendingKind::Claim { tile, .. } => {
+                if o & offer::RON != 0 {
+                    v.push(draw::OfferButton { win: true, ..button("ロン", k(Action::Ron)) });
+                }
+                if o & offer::KAN != 0 {
+                    v.push(button("カン", k(Action::Kan)));
+                }
+                if o & offer::PON != 0 {
+                    v.push(button("ポン", k(Action::Pon)));
+                }
+                if o & offer::CHI != 0 {
+                    v.push(button("チー", k(Action::Chi)));
+                }
+                v.push(draw::OfferButton { quiet: true, ..button("スルー", k(Action::Pass)) });
+                self.claim_menu(tile, o).len()
+            }
+        };
+        if v.iter().all(|b| b.quiet) {
+            return Vec::new();
+        }
+        let accept = match p.kind {
+            // Enter discards on our own turn, so only y takes what is offered
+            PendingKind::OurTurn { .. } => k(Action::Accept),
+            PendingKind::Claim { .. } => format!("{} / {}", k(Action::Accept), self.keymap.keys_for(Action::Confirm).split('/').next().unwrap_or("Enter")),
+        };
+        match takes {
+            0 => {}
+            1 => {
+                // one way to do one thing: y goes on its button. Two ways to pon (with or
+                // without the red five) count as two, and get the 選ぶ button instead.
+                if let Some(b) = v.iter_mut().find(|b| !b.quiet) {
+                    b.keys = format!("{} / {accept}", b.keys);
+                }
+            }
+            _ => v.insert(0, button("選ぶ", accept)),
+        }
+        v
     }
 
     /// Tiles the highlighted menu entry would take from our hand.
@@ -970,7 +1108,7 @@ impl App {
             Phase::Starting => parts.push("開始待ち…".into()),
             Phase::Playing => {
                 if let Mode::Menu { options, cursor, .. } = &self.mode {
-                    parts.push(format!("[{}] 選ぶ", k(Action::Left) + "/" + &k(Action::Right)));
+                    parts.push(format!("[{}/{} {}/{}] 選ぶ", k(Action::Up), k(Action::Down), k(Action::SplitLeft), k(Action::SplitRight)));
                     if let Some(o) = options.get(*cursor) {
                         let shape: Vec<String> = o.row.tiles.iter().map(|(t, c)| if *c { format!("[{}]", t.short()) } else { t.short() }).collect();
                         parts.push(format!("[{}] {} {}", k(Action::Confirm), o.row.label, shape.join("")));
@@ -1002,6 +1140,12 @@ impl App {
                             if self.game.drawn.is_some() {
                                 parts.push(format!("[{}] ツモ切り", k(Action::Tsumogiri)));
                             }
+                            let turn = self.turn_menu(o);
+                            match turn.as_slice() {
+                                [] => {}
+                                [one] => parts.push(format!("[{}] {}", k(Action::Accept), one.row.label)),
+                                _ => parts.push(format!("[{}] 選ぶ…", k(Action::Accept))),
+                            }
                             if o & offer::TSUMO != 0 {
                                 parts.push(format!("[{}] ツモ", k(Action::Tsumo)));
                             }
@@ -1026,9 +1170,9 @@ impl App {
                                 (1, _, true, _) => "カン",
                                 (1, _, _, true) => "ポン",
                                 (1, _, _, _) => "チー",
-                                _ => "鳴く…",
+                                _ => "選ぶ…",
                             };
-                            parts.push(format!("[{}] {what}", k(Action::Confirm)));
+                            parts.push(format!("[{}/{}] {what}", k(Action::Accept), k(Action::Confirm)));
                             if o & offer::RON != 0 {
                                 parts.push(format!("[{}] ロン", k(Action::Ron)));
                             }
@@ -1108,6 +1252,7 @@ impl App {
             (self.keymap.keys_for(Action::TextBigger) + " / " + &self.keymap.keys_for(Action::TextSmaller), "文字を大きく / 文字を小さく"),
             (self.keymap.keys_for(Action::ToggleGloss), "英語併記 切替"),
             (self.keymap.keys_for(Action::ToggleLocal), "ローカル対戦 切替 (ロビー時)"),
+            (self.keymap.keys_for(Action::Accept), "鳴き・和了を受ける (一つなら即決、複数なら選ぶ)"),
             (self.keymap.keys_for(Action::Tsumogiri), "ツモ切り"),
             (self.keymap.keys_for(Action::Riichi), "リーチ (選択モード切替)"),
             (self.keymap.keys_for(Action::Tsumo), "ツモ和了"),
@@ -1123,7 +1268,7 @@ impl App {
             (self.keymap.keys_for(Action::ToggleAutoPass), "自動スルー 切替"),
             (self.keymap.keys_for(Action::ToggleAutoDiscard), "リーチ後の自動ツモ切り 切替"),
             (self.keymap.keys_for(Action::ToggleAutoWin), "自動和了 切替"),
-            (self.keymap.keys_for(Action::CopyLog), "牌譜URLをコピー"),
+            (self.keymap.keys_for(Action::Accept), "終局後: 牌譜URLをコピー"),
             (self.keymap.keys_for(Action::Reconnect), "再接続 (対局中なら復帰)"),
             (self.keymap.keys_for(Action::ToggleLog), "通信ログ表示"),
             (self.keymap.keys_for(Action::Help), "このヘルプ"),
@@ -1247,6 +1392,7 @@ impl eframe::App for App {
                     _ => {
                         let lay = draw::Layout::new(rect, self.tile_style);
                         let split_labels = (self.keymap.keys_for(Action::SplitLeft), self.keymap.keys_for(Action::SplitRight));
+                        let offers = self.offer_buttons();
                         let view = draw::View {
                             game: &self.game,
                             sel: self.sel,
@@ -1260,6 +1406,7 @@ impl eframe::App for App {
                             furiten_warn: &self.analysis.furiten_warn,
                             furiten_now: self.analysis.furiten_now,
                             info: &self.analysis.info,
+                            offers: &offers,
                         };
                         draw::table(ui.painter(), &lay, &view);
                         if let Mode::Menu { title, options, cursor } = &self.mode {

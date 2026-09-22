@@ -7,6 +7,9 @@ use std::collections::HashMap;
 pub enum Action {
     Left,
     Right,
+    /// Menus only: the previous / next entry.
+    Up,
+    Down,
     First,
     Last,
     SelectDrawn,
@@ -41,8 +44,9 @@ pub enum Action {
     ToggleAutoPass,
     ToggleAutoDiscard,
     ToggleAutoWin,
-    /// Copy the game log URL to the clipboard.
-    CopyLog,
+    /// Take what is on offer: the call, win or declaration when there is only one, a menu of
+    /// them when there are several. After the game, copy the log URL instead.
+    Accept,
     /// Reconnect to the server (rejoins a running game).
     Reconnect,
     ToggleLog,
@@ -81,6 +85,8 @@ impl Default for Keymap {
             (Chord::plain(Key::ArrowLeft), Left),
             (Chord::plain(Key::L), Right),
             (Chord::plain(Key::ArrowRight), Right),
+            (Chord::plain(Key::ArrowUp), Up),
+            (Chord::plain(Key::ArrowDown), Down),
             (Chord::plain(Key::Home), First),
             (Chord::plain(Key::Num0), First),
             (Chord::plain(Key::End), Last),
@@ -111,7 +117,7 @@ impl Default for Keymap {
             (Chord::plain(Key::F5), ToggleAutoPass),
             (Chord::plain(Key::F6), ToggleAutoDiscard),
             (Chord::plain(Key::F7), ToggleAutoWin),
-            (Chord::plain(Key::Y), CopyLog),
+            (Chord::plain(Key::Y), Accept),
             (Chord::ctrl(Key::R), Reconnect),
             (Chord::plain(Key::N), Pass),
             (Chord::plain(Key::Num9), Kyuushu),
@@ -168,6 +174,8 @@ impl Keymap {
                 let k = match c.key {
                     Key::ArrowLeft => "←".to_string(),
                     Key::ArrowRight => "→".to_string(),
+                    Key::ArrowUp => "↑".to_string(),
+                    Key::ArrowDown => "↓".to_string(),
                     Key::Enter => "Enter".to_string(),
                     Key::Space => "Space".to_string(),
                     Key::Escape => "Esc".to_string(),

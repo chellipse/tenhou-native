@@ -46,20 +46,21 @@ holds several tiles discards the tile you just drew.
 | `Esc` | reset the selection to the whole hand |
 | `r` | riichi: highlights tiles that keep tenpai, then discard one; `r`/`Esc` cancels |
 | `t` | tsumo |
-| `Enter` | on a call offer: accept it (a menu lists the choices when there is more than one) |
+| `y` | take what is on offer — ron, a call, tsumo, riichi, a kan: at once when there is only one thing to take, otherwise a menu of every choice |
+| `Enter` | on a call offer: the same as `y` (on your own turn `Enter` discards, so there only `y` does it) |
 | `o` | ron |
 | `p` `c` `K` | pon / chi / kan directly |
 | `n` `Esc` | pass on a call |
 | `9` | kyuushu kyuuhai |
 | `U` | nuki (3-player north) |
-| `h` `l` `j` `k` + `Enter`, or `1`-`9` | pick an entry in a menu, or a table in the lobby |
+| `↑` `↓` `j` `k` `h` `l` + `Enter`, or `1`-`9` | pick an entry in a menu, or a table in the lobby |
 | `Enter` | continue after a round result |
 | `v` `F2` | switch tile artwork between traditional faces and numerals (`--tiles` sets the default) |
 | `F4` | in the lobby: play offline against the built-in opponents, or back to the server |
 | `+` `-` | bigger / smaller text (`--text-scale` sets the default) |
 | `e` `F3` | English glosses beside the Japanese, on or off (`--no-english` starts them off) |
 | `F5` `F6` `F7` | toggle auto-pass on calls / auto-tsumogiri after riichi / auto-win |
-| `y` | copy the game log URL (shown on the final result screen) |
+| `y` | after the game: copy the game log URL (shown on the final result screen) |
 | `C-r` | reconnect; rejoins the running game when there is one |
 | `` ` `` `F12` | toggle the protocol log |
 | `?` `F1` | key help |
@@ -70,9 +71,14 @@ All bindings live in `src/keys.rs`.
 When a call can be made in more than one way, a menu opens showing each option as the meld it
 would build: your tiles upright, the claimed tile turned sideways and outlined, and the shanten
 you would be left with. The tiles the highlighted option takes from your hand are raised and
-outlined while the rest dim, so you can see the combination before committing. Move with `h`/`l`
-(or `j`/`k`), confirm with `Enter`, or press the option's number. A call with only one possible
+outlined while the rest dim, so you can see the combination before committing. Move with `↑`/`↓`
+(or `j`/`k`, `h`/`l`), confirm with `Enter` or `y`, or press the option's number. A call with only one possible
 shape is sent immediately without a menu.
+
+Whatever is on offer also shows as large buttons above the hand, as in the official client:
+ロン and ツモ in red, every button with its key, and `y` on the one it would take. When there
+is more than one thing to take, `y` sits on a 選ぶ (choose) button of its own instead, and the
+menu it opens lists every option — ending with スルー (pass) when it is a call.
 
 ## What the table shows
 

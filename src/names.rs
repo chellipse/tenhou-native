@@ -43,6 +43,15 @@ pub fn g(s: &str) -> String {
     out
 }
 
+/// The English for exactly this term, when glosses are on. For labels that set their
+/// English apart from the Japanese rather than in parentheses after it.
+pub fn gloss(s: &str) -> Option<&'static str> {
+    if !gloss_on() {
+        return None;
+    }
+    table().iter().find(|(ja, _)| *ja == s).map(|(_, en)| *en)
+}
+
 fn table() -> &'static Vec<(&'static str, &'static str)> {
     static TABLE: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -68,6 +77,10 @@ const GLOSSARY: &[(&str, &str)] = &[
     ("再接続中", "reconnecting"),
     ("再接続します", "reconnecting"),
     ("選択肢なし", "nothing to pick"),
+    ("捨て牌を選ぶ", "pick the discard"),
+    ("鳴き・和了を受ける", "take the call or win on offer"),
+    ("終局後", "after the game"),
+    ("一つなら即決、複数なら選ぶ", "at once if only one, else choose"),
     ("もう一度でツモ切り", "again to tsumogiri"),
     ("リプレイモード: どれかを選ぶと記録が再生されます", "replay mode: pick any table"),
     ("この対局はこのPCの中だけで進みます", "played entirely on this machine"),

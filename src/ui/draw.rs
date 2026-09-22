@@ -196,6 +196,21 @@ pub struct MeldRow {
     pub note: String,
 }
 
+/// A button above the hand for something on offer, as the official client shows them.
+#[derive(Clone, Debug)]
+pub struct OfferButton {
+    /// "ロン", "チー", …
+    pub label: &'static str,
+    /// The keys that do it, e.g. "o / y".
+    pub keys: String,
+    /// A win: drawn in red so it cannot be missed.
+    pub win: bool,
+    /// Under way (riichi, while its discard is being chosen).
+    pub active: bool,
+    /// Letting the tile go: drawn quieter than the calls.
+    pub quiet: bool,
+}
+
 /// One wait for the info panel.
 pub struct WaitInfo {
     pub kind: u8,
@@ -229,6 +244,8 @@ pub struct View<'a> {
     pub furiten_warn: &'a [bool],
     pub furiten_now: bool,
     pub info: &'a Info,
+    /// What we could do besides discarding, as buttons above the hand.
+    pub offers: &'a [OfferButton],
 }
 
 pub fn table(p: &Painter, lay: &Layout, v: &View) {
@@ -245,6 +262,60 @@ pub fn table(p: &Painter, lay: &Layout, v: &View) {
 
     if let Some((c, t)) = v.clock {
         clock_box(p, lay, v, c, &t);
+    }
+    offer_bar(p, lay, v);
+}
+
+/// The calls, wins and declarations on offer, as a row of large buttons ending at the right
+/// edge of the hand, high enough to clear the selection marks and furiten badges above it.
+fn offer_bar(p: &Painter, lay: &Layout, v: &View) {
+    if v.offers.is_empty() {
+        return;
+    }
+    let fs = (lay.hand.y * 0.34).max(16.0) * text_scale();
+    let small = fs * 0.42;
+    let pad = fs * 0.35;
+    let gap = fs * 0.3;
+    // each button: the Japanese large, then the English and the keys on one line beneath
+    let sizes: Vec<Vec2> = v
+        .offers
+        .iter()
+        .map(|b| {
+            let big = p.layout_no_wrap(b.label.to_string(), FontId::proportional(fs), TEXT).size().x;
+            let en = names::gloss(b.label).map(|s| p.layout_no_wrap(s.to_string(), FontId::proportional(small), TEXT).size().x + small).unwrap_or(0.0);
+            let keys = p.layout_no_wrap(b.keys.clone(), FontId::monospace(small), TEXT).size().x;
+            vec2(big.max(en + keys) + pad * 2.0, fs * 1.15 + small * 1.3 + pad * 1.4)
+        })
+        .collect();
+    let w: f32 = sizes.iter().map(|s| s.x).sum::<f32>() + gap * (sizes.len() - 1) as f32;
+    let h = sizes.iter().map(|s| s.y).fold(0.0, f32::max);
+    let n = v.game.hand.len();
+    let hand = lay.hand_tile_rect(n, n);
+    let left = (hand.right() - w).max(lay.rect.left() + lay.gap);
+    let top = hand.top() - lay.gap * 3.0 - h;
+    let mut x = left;
+    for (b, size) in v.offers.iter().zip(sizes) {
+        let r = Rect::from_min_size(pos2(x, top + h - size.y), size);
+        let (fill, edge, ink) = if b.active {
+            (CURSOR, CURSOR, BORDER)
+        } else if b.win {
+            (Color32::from_rgb(0xb0, 0x1e, 0x1e), Color32::from_rgb(0xff, 0x9a, 0x7a), TEXT)
+        } else if b.quiet {
+            (PANEL, Color32::from_white_alpha(60), TEXT_DIM)
+        } else {
+            (PANEL, CURSOR, TEXT)
+        };
+        p.rect(r, CornerRadius::same(8), fill, Stroke::new(2.0, edge), StrokeKind::Inside);
+        p.text(pos2(r.center().x, r.top() + pad * 0.7 + fs * 0.58), Align2::CENTER_CENTER, b.label, FontId::proportional(fs), ink);
+        let foot = r.bottom() - pad * 0.7 - small * 0.6;
+        let sub = if b.active { BORDER } else { TEXT_DIM };
+        if let Some(en) = names::gloss(b.label) {
+            p.text(pos2(r.left() + pad, foot), Align2::LEFT_CENTER, en, FontId::proportional(small), sub);
+            p.text(pos2(r.right() - pad, foot), Align2::RIGHT_CENTER, &b.keys, FontId::monospace(small), if b.active { BORDER } else { CURSOR });
+        } else {
+            p.text(pos2(r.center().x, foot), Align2::CENTER_CENTER, &b.keys, FontId::monospace(small), if b.active { BORDER } else { CURSOR });
+        }
+        x += size.x + gap;
     }
 }
 
@@ -694,8 +765,8 @@ fn info_panel(p: &Painter, lay: &Layout, info: &Info) {
 /// The call menu: one row per possible meld, drawn as the tiles it would produce.
 /// The claimed tile is turned sideways and outlined, exactly as it will sit in the meld.
 pub fn menu(p: &Painter, lay: &Layout, title: &str, rows: &[MeldRow], cursor: usize, hand_len: usize) {
-    let fs = (lay.hand.y * 0.28).clamp(13.0, 19.0);
-    let ts = lay.small;
+    let fs = (lay.hand.y * 0.34).clamp(16.0, 30.0);
+    let ts = lay.hand * 0.72;
     let row_h = (ts.y + fs * 0.7).max(fs * 2.0);
     // measure the glossed text: "チー (chi)" is a good deal wider than "チー"
     let text_w = |s: String, size: f32| p.layout_no_wrap(names::g(&s), fp(size), TEXT).size().x;
@@ -709,7 +780,7 @@ pub fn menu(p: &Painter, lay: &Layout, title: &str, rows: &[MeldRow], cursor: us
     let margin = lay.gap * 0.5;
     let room = hand.left() - lay.rect.left() - margin;
     let left = if room >= w { (hand.left() - lay.gap - w).max(lay.rect.left() + margin) } else { lay.center.x - w / 2.0 };
-    let r = Rect::from_min_size(pos2(left, hand.top() - lay.gap * 1.4 - h), vec2(w, h));
+    let r = Rect::from_min_size(pos2(left, (hand.top() - lay.gap * 1.4 - h).max(lay.rect.top() + margin)), vec2(w, h));
     p.rect(r, CornerRadius::same(8), PANEL, Stroke::new(1.5, CURSOR), StrokeKind::Inside);
     gt(p,pos2(r.left() + fs, r.top() + fs * 1.1), Align2::LEFT_CENTER, title, fp(fs * 1.1), CURSOR);
 
