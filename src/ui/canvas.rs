@@ -1,8 +1,8 @@
 //! A tiny drawing recorder so a tile can be painted upright and then emitted rotated by a
 //! multiple of 90° (opponents' tiles, riichi tiles, called tiles).
 
-use egui::epaint::TextShape;
-use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
+use egui::epaint::{Mesh, TextShape, Vertex};
+use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureId, Vec2, pos2, vec2};
 
 /// Clockwise quarter turns.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -69,10 +69,8 @@ enum Prim {
     Rect { r: Rect, radius: f32, fill: Color32, stroke: Stroke },
     RectStroke { r: Rect, radius: f32, stroke: Stroke, kind: StrokeKind },
     Circle { c: Pos2, r: f32, fill: Color32, stroke: Stroke },
-    Line { a: Pos2, b: Pos2, stroke: Stroke },
     Text { pos: Pos2, anchor: Align2, text: String, font: FontId, color: Color32 },
-    Ellipse { c: Pos2, radius: Vec2, fill: Color32 },
-    Poly { pts: Vec<Pos2>, fill: Color32, stroke: Stroke },
+    Image { r: Rect, tex: TextureId, tint: Color32 },
 }
 
 pub struct Canvas {
@@ -100,24 +98,13 @@ impl Canvas {
         self.circle(c, r, fill, Stroke::NONE);
     }
 
-    pub fn circle_stroke(&mut self, c: Pos2, r: f32, stroke: Stroke) {
-        self.circle(c, r, Color32::TRANSPARENT, stroke);
-    }
-
-    pub fn line(&mut self, a: Pos2, b: Pos2, stroke: Stroke) {
-        self.prims.push(Prim::Line { a, b, stroke });
-    }
-
     pub fn text(&mut self, pos: Pos2, anchor: Align2, text: impl Into<String>, font: FontId, color: Color32) {
         self.prims.push(Prim::Text { pos, anchor, text: text.into(), font, color });
     }
 
-    pub fn ellipse(&mut self, c: Pos2, radius: Vec2, fill: Color32) {
-        self.prims.push(Prim::Ellipse { c, radius, fill });
-    }
-
-    pub fn polygon(&mut self, pts: Vec<Pos2>, fill: Color32, stroke: Stroke) {
-        self.prims.push(Prim::Poly { pts, fill, stroke });
+    /// A texture stretched over `r`, its colours multiplied by `tint`.
+    pub fn image(&mut self, r: Rect, tex: TextureId, tint: Color32) {
+        self.prims.push(Prim::Image { r, tex, tint });
     }
 
     /// Emit everything to `p`, rotated by `rot` around `center`.
@@ -134,9 +121,6 @@ impl Canvas {
                 Prim::Circle { c, r, fill, stroke } => {
                     p.circle(rot.point(c, center), r, fill, stroke);
                 }
-                Prim::Line { a, b, stroke } => {
-                    p.line_segment([rot.point(a, center), rot.point(b, center)], stroke);
-                }
                 Prim::Text { pos, anchor, text, font, color } => {
                     let galley = p.layout_no_wrap(text, font, color);
                     let upright = anchor.anchor_size(pos, galley.size());
@@ -146,12 +130,19 @@ impl Canvas {
                     shape.angle = rot.angle();
                     p.add(Shape::Text(shape));
                 }
-                Prim::Ellipse { c, radius, fill } => {
-                    p.add(Shape::ellipse_filled(rot.point(c, center), rot.size(radius), fill));
-                }
-                Prim::Poly { pts, fill, stroke } => {
-                    let pts: Vec<Pos2> = pts.into_iter().map(|q| rot.point(q, center)).collect();
-                    p.add(Shape::convex_polygon(pts, fill, stroke));
+                Prim::Image { r, tex, tint } => {
+                    // The texture was rendered at this size in physical pixels; lining its
+                    // corner up with a pixel keeps it from being resampled half a pixel off.
+                    let ppp = p.pixels_per_point();
+                    let min = rot.rect(r, center).min;
+                    let shift = vec2((min.x * ppp).round() / ppp - min.x, (min.y * ppp).round() / ppp - min.y);
+                    let mut mesh = Mesh::with_texture(tex);
+                    for (corner, uv) in [(r.left_top(), pos2(0.0, 0.0)), (r.right_top(), pos2(1.0, 0.0)), (r.right_bottom(), pos2(1.0, 1.0)), (r.left_bottom(), pos2(0.0, 1.0))] {
+                        mesh.vertices.push(Vertex { pos: rot.point(corner, center) + shift, uv, color: tint });
+                    }
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    p.add(Shape::mesh(mesh));
                 }
             }
         }

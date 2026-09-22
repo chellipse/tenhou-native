@@ -21,8 +21,6 @@ pub const MAN: Color32 = Color32::from_rgb(0x8b, 0x1a, 0x1a);
 pub const PIN: Color32 = Color32::from_rgb(0x1f, 0x4e, 0xa3);
 pub const SOU: Color32 = Color32::from_rgb(0x1f, 0x7a, 0x3a);
 pub const RED: Color32 = Color32::from_rgb(0xd6, 0x1c, 0x1c);
-pub const INK: Color32 = Color32::from_rgb(0x1b, 0x1b, 0x1b);
-pub const WHITE_DRAGON: Color32 = Color32::from_rgb(0x4a, 0x7f, 0xb5);
 pub const CURSOR: Color32 = Color32::from_rgb(0xff, 0xd7, 0x3a);
 pub const LEGAL: Color32 = Color32::from_rgb(0x6c, 0xf0, 0x8a);
 pub const CLAIM: Color32 = Color32::from_rgb(0xff, 0x8c, 0x3a);
@@ -97,7 +95,7 @@ pub fn tile(p: &Painter, rect: Rect, tile: Option<Tile>, style: TileStyle, opts:
             if let Some(c) = opts.outline {
                 cv.rect_stroke(up.expand(1.5), radius, Stroke::new(2.5, c), StrokeKind::Outside);
             }
-            face::paint(&mut cv, up, t, style, opts.dim);
+            face::paint(&mut cv, p.ctx(), up, t, style, opts.dim);
         }
     }
     cv.finish(p, opts.rot, rect.center());

@@ -1,5 +1,6 @@
 //! The eframe application: input handling, state, and screen composition.
 
+mod art;
 pub mod canvas;
 pub mod draw;
 pub mod face;

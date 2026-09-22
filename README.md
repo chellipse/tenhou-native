@@ -15,6 +15,12 @@ cargo run -- --replay fixtures/testplay-4p-tonpuu.log  # replay a recorded game 
 
 Needs a CJK font. Noto Sans CJK is found through `fc-match`; override with `MAHJONG_FONT=/path/to/font.ttf`.
 
+The tile faces are FluffyStuff's [riichi-mahjong-tiles](https://github.com/FluffyStuff/riichi-mahjong-tiles),
+the artwork of a standard Japanese set, public domain (`assets/tiles/LICENSE.md`), with the
+winds recoloured from navy to black as on Tenhou. They are
+built into the binary and rendered at whatever size each tile is drawn, so they stay sharp at
+any window size or text scale. `v` swaps the suited tiles for plain numerals.
+
 The table is labelled in Japanese, as the game is, with an English gloss in parentheses after
 every term it knows — 振聴 (furiten), 東1局 (east 1), 平和 (pinfu), 持ち時間 (bank). Turn them
 off with `e` once they stop being useful, or start without them via `--no-english`. All text
@@ -146,5 +152,5 @@ with the game id and the server replays the table state.
 - `src/game.rs` table state from server messages, call/riichi helpers
 - `src/hand.rs` completeness, waits and shanten
 - `src/score.rs` yaku detection, fu and points with a full breakdown (Tenhou rules)
-- `src/ui/` egui app and table painting
+- `src/ui/` egui app and table painting; `src/ui/art.rs` renders the tile faces from `assets/tiles/`
 - `tools/tenhou_probe.py` dependency-free protocol probe that can also record fixtures
