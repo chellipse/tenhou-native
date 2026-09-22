@@ -70,6 +70,13 @@ const GLOSSARY: &[(&str, &str)] = &[
     ("選択肢なし", "nothing to pick"),
     ("もう一度でツモ切り", "again to tsumogiri"),
     ("リプレイモード: どれかを選ぶと記録が再生されます", "replay mode: pick any table"),
+    ("この対局はこのPCの中だけで進みます", "played entirely on this machine"),
+    ("ローカル対戦: サーバーに接続しません", "offline: no server involved"),
+    ("ローカル対戦 切替", "offline play on/off"),
+    ("ローカル対戦", "offline"),
+    ("対局場所", "playing at"),
+    ("天鳳サーバー", "the tenhou server"),
+    ("時計なし", "no clock"),
     // rounds
     ("東1局", "east 1"), ("東2局", "east 2"), ("東3局", "east 3"), ("東4局", "east 4"),
     ("南1局", "south 1"), ("南2局", "south 2"), ("南3局", "south 3"), ("南4局", "south 4"),
@@ -202,6 +209,12 @@ pub fn yaku(id: u32) -> &'static str {
         "赤ドラ",
     ];
     NAMES.get(id as usize).copied().unwrap_or("役?")
+}
+
+/// Tenhou's id for a yaku named the way `score.rs` names it. The offline engine needs it
+/// to write AGARI messages that look like the server's.
+pub fn yaku_id(name: &str) -> Option<u32> {
+    (0..55).find(|&i| yaku(i) == name)
 }
 
 pub fn ryuukyoku(kind: Option<&str>) -> &'static str {

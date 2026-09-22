@@ -8,6 +8,7 @@ with egui.
 nix develop
 cargo run --release -- --name ID12345678-abcdefgh    # your Tenhou ID from the browser's localStorage
 cargo run --release                                    # anonymous NoName session
+cargo run --release -- --local                         # play the built-in opponents, no server, no clock
 cargo run -- --join 7 --autoplay                       # smoke test against the server's COM table
 cargo run -- --replay fixtures/testplay-4p-tonpuu.log  # replay a recorded game offline
 ```
@@ -48,6 +49,7 @@ holds several tiles discards the tile you just drew.
 | `h` `l` `j` `k` + `Enter`, or `1`-`9` | pick an entry in a menu, or a table in the lobby |
 | `Enter` | continue after a round result |
 | `v` `F2` | switch tile artwork between traditional faces and numerals (`--tiles` sets the default) |
+| `F4` | in the lobby: play offline against the built-in opponents, or back to the server |
 | `+` `-` | bigger / smaller text (`--text-scale` sets the default) |
 | `e` `F3` | English glosses beside the Japanese, on or off (`--no-english` starts them off) |
 | `F5` `F6` `F7` | toggle auto-pass on calls / auto-tsumogiri after riichi / auto-win |
@@ -80,11 +82,42 @@ shape is sent immediately without a menu.
 - Dealer marker (親), whose turn it is (▶), each player's score difference from you, your placement,
   riichi tiles lying sideways, called tiles turned in melds, the latest discard outlined.
 - **Clock** beside the hand whenever it is your decision: seconds left, the per-turn allowance and
-  the hand's remaining bank as separate bars. See [Thinking time](#thinking-time).
+  the hand's remaining bank as separate bars. See [Thinking time](#thinking-time). Offline there is
+  nothing to count, so the box stays away.
 - **Barred tiles** are dimmed and the discard is refused: 喰い替え after your own chi or pon (the
   tile you called, plus the far end of the run when your two tiles were consecutive — marked
   喰替), and every tile but the drawn one once your riichi is live. Neither is enforced by the
   server, so the client is the only guard; see `docs/tenhou-protocol.md`.
+
+## Offline play
+
+`F4` in the lobby (or `--local`) swaps the server for a game dealt in this process, with
+three built-in opponents. Nothing is sent anywhere, nothing is timed: the engine simply
+waits for you, for as long as you like, so there is no clock on screen and no socket to
+be dropped from. Useful for trying a line out, for reading the scoring panel without a
+countdown, and for exercising the client without the server's patience running out.
+
+The engine (`src/local.rs`) writes the same JSON the server does — the protocol log shows
+the same frames — so everything above it behaves identically: calls, riichi, furiten,
+kuikae, dora and ura, honba and riichi sticks, tenpai payments, uma and oka at the end.
+Scoring goes through the same `src/score.rs` the info panel uses, which does mean a
+scoring bug would agree with itself here; the server remains the honest referee.
+
+The opponents (`src/bot.rs`) count shanten and ukeire, riichi when they are tenpai, call
+only when there is a yaku in sight, and throw safe tiles against a riichi. They are there
+to make the table move, not to be a challenge.
+
+```
+--local              start offline (F4 toggles it in the lobby)
+--seed 1234          fix the shuffle, so the same game can be dealt again
+--bot-delay 450      pause before each opponent's move, in milliseconds
+```
+
+Four players only, and the rules stop a little short of the real thing: no double ron
+(the player nearest the discarder takes it), no pao, no kan while in riichi, and the
+four-kan abort fires as soon as the fourth kan's discard passes. Everything else — the
+abortive draws, nagashi mangan, dealer repeats, the extra rounds when nobody has 30000 —
+is there.
 
 ## Thinking time
 
@@ -107,7 +140,9 @@ with the game id and the server replays the table state.
 ## Layout
 
 - `src/protocol.rs` message parsing and encoding, see `docs/tenhou-protocol.md`
-- `src/net.rs` WebSocket thread with keepalive, plus a log replayer
+- `src/net.rs` WebSocket thread with keepalive, plus a log replayer and the offline engine's thread
+- `src/local.rs` offline play: wall, rules, scoring and result messages, with no clock
+- `src/bot.rs` the opponents it deals against
 - `src/game.rs` table state from server messages, call/riichi helpers
 - `src/hand.rs` completeness, waits and shanten
 - `src/score.rs` yaku detection, fu and points with a full breakdown (Tenhou rules)

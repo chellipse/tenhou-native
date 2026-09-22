@@ -35,6 +35,8 @@ pub enum Action {
     TextBigger,
     TextSmaller,
     ToggleGloss,
+    /// Play the built-in opponents instead of the server (lobby only).
+    ToggleLocal,
     /// Auto toggles: pass on calls, tsumogiri after riichi, win automatically.
     ToggleAutoPass,
     ToggleAutoDiscard,
@@ -105,6 +107,7 @@ impl Default for Keymap {
             (Chord::plain(Key::Minus), TextSmaller),
             (Chord::plain(Key::E), ToggleGloss),
             (Chord::plain(Key::F3), ToggleGloss),
+            (Chord::plain(Key::F4), ToggleLocal),
             (Chord::plain(Key::F5), ToggleAutoPass),
             (Chord::plain(Key::F6), ToggleAutoDiscard),
             (Chord::plain(Key::F7), ToggleAutoWin),

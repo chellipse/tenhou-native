@@ -1,7 +1,9 @@
+mod bot;
 mod clock;
 mod game;
 mod hand;
 mod keys;
+mod local;
 mod meld;
 mod names;
 mod net;
@@ -36,9 +38,23 @@ struct Args {
     #[arg(long, default_value_t = 350)]
     replay_delay: u64,
 
-    /// Join a lobby preset immediately after login (the number shown in the lobby, e.g. 7 for the COM test table).
+    /// Join a preset immediately after login: the number shown in the lobby, e.g. 7 for
+    /// the server's COM test table, or 1 and 2 for the offline tables under --local.
     #[arg(long)]
     join: Option<u8>,
+
+    /// Play offline against the built-in opponents: no server, no connection, no clock.
+    /// Can also be switched on from the lobby.
+    #[arg(long)]
+    local: bool,
+
+    /// Fixed shuffle seed for offline play, so the same game can be dealt again.
+    #[arg(long)]
+    seed: Option<u64>,
+
+    /// Pause before each move an offline opponent makes, in milliseconds.
+    #[arg(long, default_value_t = 450)]
+    bot_delay: u64,
 
     /// Play automatically (tsumogiri, pass on calls, take wins). For testing the client, not for real lobbies.
     #[arg(long)]
@@ -83,6 +99,9 @@ fn main() -> eframe::Result {
         url: args.url,
         replay: args.replay,
         replay_delay_ms: args.replay_delay,
+        local: args.local,
+        seed: args.seed,
+        bot_delay_ms: args.bot_delay,
         auto_join: args.join,
         autoplay: args.autoplay,
         autoplay_delay_ms: args.autoplay_delay,

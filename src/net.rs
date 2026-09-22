@@ -118,6 +118,18 @@ async fn run_ws(
     }
 }
 
+/// Play against the built-in opponents with no server involved. The engine in
+/// `src/local.rs` answers on this thread exactly as the server would, minus the clock.
+pub fn local(opts: crate::local::Options, ctx: egui::Context) -> Link {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ev_tx, ev_rx) = std_mpsc::channel();
+    std::thread::Builder::new()
+        .name("mahjong-local".into())
+        .spawn(move || crate::local::run(opts, cmd_rx, ev_tx, ctx))
+        .expect("spawn local game thread");
+    Link { tx: cmd_tx, rx: ev_rx }
+}
+
 /// Replay a recorded log (lines of `HH:MM:SS << {json}` as written by tools/tenhou_probe.py).
 /// Server lines are fed to the UI with `delay` between them; whenever the recorded message
 /// expects an answer from us, the replay waits for any action from the UI (which is otherwise ignored).

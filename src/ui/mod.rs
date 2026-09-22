@@ -25,6 +25,12 @@ pub struct Options {
     pub url: String,
     pub replay: Option<String>,
     pub replay_delay_ms: u64,
+    /// Start offline, playing the built-in opponents instead of the server.
+    pub local: bool,
+    /// Fixed shuffle seed for offline play.
+    pub seed: Option<u64>,
+    /// Pause before each move an offline opponent makes.
+    pub bot_delay_ms: u64,
     pub auto_join: Option<u8>,
     pub autoplay: bool,
     pub autoplay_delay_ms: u64,
@@ -105,6 +111,13 @@ pub const PRESETS: &[Preset] = &[
     Preset { key: 8, label: "テスト対局  三麻 東風  対COM", lobby: 0, game_type: gametype::SANMA },
 ];
 
+/// Tables dealt in this process instead of by the server. The opponents are ours either
+/// way, so the only choice left is how long the game runs. Four players only.
+pub const LOCAL_PRESETS: &[Preset] = &[
+    Preset { key: 1, label: "ローカル対戦  四麻 東風  対COM", lobby: 0, game_type: 0 },
+    Preset { key: 2, label: "ローカル対戦  四麻 東南  対COM", lobby: 0, game_type: gametype::HANCHAN },
+];
+
 /// One entry of the call menu: the message to send, what it would build, and what it costs us.
 #[derive(Clone, Debug)]
 pub struct MenuOption {
@@ -137,6 +150,8 @@ pub struct App {
     tile_style: TileStyle,
     text_scale: f32,
     gloss: bool,
+    /// Playing the built-in opponents in this process rather than over the wire.
+    local: bool,
     mode: Mode,
     log: Vec<String>,
     show_log: bool,
@@ -170,13 +185,14 @@ struct Analysis {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> App {
         install_fonts(&cc.egui_ctx);
-        let link = open_link(&opts, cc.egui_ctx.clone());
+        let link = open_link(&opts, opts.local, cc.egui_ctx.clone());
         draw::set_text_scale(opts.text_scale);
         names::set_gloss(opts.gloss);
         App {
             tile_style: opts.tile_style,
             text_scale: opts.text_scale,
             gloss: opts.gloss,
+            local: opts.local,
             keys_script: opts.press.as_deref().map(KeyScript::parse),
             opts,
             keymap: Keymap::default(),
@@ -246,7 +262,7 @@ impl App {
     /// Open a fresh connection. With `rejoin`, HELO carries the last game id so the server
     /// puts us back into a running game (REINIT follows).
     fn reconnect(&mut self, ctx: &egui::Context, rejoin: bool) {
-        self.link = open_link(&self.opts, ctx.clone());
+        self.link = open_link(&self.opts, self.local, ctx.clone());
         if !rejoin {
             self.rejoin_gpid = None;
         }
@@ -357,6 +373,10 @@ impl App {
                     draw::set_text_scale(self.text_scale);
                     self.status = format!("文字サイズ {:.0}%", self.text_scale * 100.0);
                 }
+                Action::ToggleLocal if matches!(self.game.phase, Phase::Lobby | Phase::Queued) => {
+                    let on = !self.local;
+                    self.set_local(ctx, on);
+                }
                 Action::ToggleGloss => {
                     self.gloss = !self.gloss;
                     names::set_gloss(self.gloss);
@@ -446,10 +466,24 @@ impl App {
         }
     }
 
+    /// Tables on offer: the server's, or the ones we can deal ourselves.
+    fn presets(&self) -> &'static [Preset] {
+        if self.local { LOCAL_PRESETS } else { PRESETS }
+    }
+
+    /// Switch between playing the server and playing the built-in opponents. Either way
+    /// this means a fresh link, so it is only allowed from the lobby.
+    fn set_local(&mut self, ctx: &egui::Context, on: bool) {
+        self.send(ClientMsg::Bye);
+        self.local = on;
+        self.reconnect(ctx, false);
+        self.status = if on { "ローカル対戦: サーバーに接続しません".into() } else { "天鳳サーバー".into() };
+    }
+
     fn lobby_key(&mut self, a: Action) {
         match a {
             Action::Choice(n) if self.queued.is_none() && self.connected => {
-                if let Some(p) = PRESETS.iter().find(|p| p.key == n) {
+                if let Some(p) = self.presets().iter().find(|p| p.key == n) {
                     let t = format!("{},{}", p.lobby, p.game_type);
                     self.send(ClientMsg::Join { t: Some(t.clone()) });
                     self.queued = Some(p.label.to_string());
@@ -926,7 +960,8 @@ impl App {
                 if self.queued.is_some() {
                     parts.push(format!("[{}] キャンセル", k(Action::Cancel)));
                 } else {
-                    parts.push("[1-8] 卓を選ぶ".into());
+                    let last = self.presets().iter().map(|p| p.key).max().unwrap_or(1);
+                    parts.push(format!("[1-{last}] 卓を選ぶ"));
                 }
                 parts.push(format!("[{}] 終了", k(Action::Quit)));
             }
@@ -1016,8 +1051,12 @@ impl App {
         parts.join("   ")
     }
 
-    /// The clock for the decision in front of us, if any.
+    /// The clock for the decision in front of us, if any. Offline there is nothing
+    /// counting down — the engine waits as long as it takes — so the box stays away.
     fn clock(&self) -> Option<(&crate::clock::Clock, crate::clock::Tick)> {
+        if self.local {
+            return None;
+        }
         let p = self.game.pending.as_ref()?;
         Some((&self.game.clock, self.game.clock.tick(p.since.elapsed())))
     }
@@ -1030,13 +1069,26 @@ impl App {
         y += fs * 3.0;
         let who = if self.game.uname.is_empty() { self.opts.name.clone() } else { self.game.uname.clone() };
         draw::gt(p,pos2(rect.center().x, y), Align2::CENTER_CENTER, format!("{who}   {}", self.status), draw::fp(fs * 0.9), draw::TEXT_DIM);
-        y += fs * 2.2;
-        for pr in PRESETS {
+        y += fs * 1.6;
+        let where_ = if self.local { "ローカル対戦  時計なし" } else { "天鳳サーバー" };
+        let col = if self.local { draw::LEGAL } else { draw::TEXT_DIM };
+        draw::gt(p,
+            pos2(rect.center().x, y),
+            Align2::CENTER_CENTER,
+            format!("[{}] 対局場所: {where_}", self.keymap.keys_for(Action::ToggleLocal)),
+            draw::fp(fs * 0.9),
+            col,
+        );
+        y += fs * 2.0;
+        for pr in self.presets() {
             let col = if self.queued.as_deref() == Some(pr.label) { draw::CURSOR } else { draw::TEXT };
             draw::gt(p,pos2(rect.center().x - fs * 9.0, y), Align2::LEFT_CENTER, format!("[{}]  {}", pr.key, pr.label), draw::fp(fs), col);
             y += fs * 1.6;
         }
-        if self.opts.replay.is_some() {
+        if self.local {
+            y += fs;
+            draw::gt(p,pos2(rect.center().x, y), Align2::CENTER_CENTER, "この対局はこのPCの中だけで進みます", draw::fp(fs * 0.8), draw::TEXT_DIM);
+        } else if self.opts.replay.is_some() {
             y += fs;
             draw::gt(p,pos2(rect.center().x, y), Align2::CENTER_CENTER, "リプレイモード: どれかを選ぶと記録が再生されます", draw::fp(fs * 0.8), draw::TEXT_DIM);
         }
@@ -1054,6 +1106,7 @@ impl App {
             (self.keymap.keys_for(Action::ToggleTileStyle), "牌の絵柄を切替 (伝統 / 数字)"),
             (self.keymap.keys_for(Action::TextBigger) + " / " + &self.keymap.keys_for(Action::TextSmaller), "文字を大きく / 文字を小さく"),
             (self.keymap.keys_for(Action::ToggleGloss), "英語併記 切替"),
+            (self.keymap.keys_for(Action::ToggleLocal), "ローカル対戦 切替 (ロビー時)"),
             (self.keymap.keys_for(Action::Tsumogiri), "ツモ切り"),
             (self.keymap.keys_for(Action::Riichi), "リーチ (選択モード切替)"),
             (self.keymap.keys_for(Action::Tsumo), "ツモ和了"),
@@ -1315,7 +1368,15 @@ fn draw_tilesheet(ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
-fn open_link(opts: &Options, ctx: egui::Context) -> Link {
+fn open_link(opts: &Options, local: bool, ctx: egui::Context) -> Link {
+    if local {
+        let game = crate::local::Options {
+            name: opts.name.clone(),
+            seed: opts.seed,
+            delay: Duration::from_millis(opts.bot_delay_ms),
+        };
+        return net::local(game, ctx);
+    }
     match &opts.replay {
         Some(path) => net::replay(path.clone(), Duration::from_millis(opts.replay_delay_ms), ctx),
         None => net::connect(opts.url.clone(), ctx),

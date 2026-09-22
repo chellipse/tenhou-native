@@ -249,6 +249,27 @@ The same-tile form (chi 456s calling the 6s, then discarding our other 6s) is li
 accepted. Whether the server also accepts a discard that breaks the riichi lock is
 untested — our client refuses both regardless.
 
+## Offline play
+
+`src/local.rs` speaks the server's half of all of the above, so the client can be run with
+no connection at all (`--local`, or `F4` in the lobby). It emits `HELO`, `GO`, `UN`,
+`TAIKYOKU`, `INIT`, the draw and discard tags, `N`, `REACH`, `DORA`, `FURITEN`, `AGARI`
+and `RYUUKYOKU` exactly as written above — including the offer bits, so the client's
+prompts, its furiten display and its kuikae bars all behave the same — and it accepts
+every client message the server does. Two things differ on purpose:
+
+* **No timing at all.** The engine blocks on the socket's stand-in until an answer comes,
+  so there is neither the client clock nor the server's ~50 s patience. The UI hides the
+  clock box in this mode.
+* **No game id.** `GO` carries no `gpid` and `TAIKYOKU` no `log`, like test play, so there
+  is nothing to rejoin and no 牌譜 URL to copy.
+
+Rules the offline engine simplifies, all of them rare: a tile claimed by two players goes
+to the one nearest the discarder rather than paying both (three claims is still a `ron3`
+abort), there is no pao liability, kans are not offered to a player in riichi, and the
+`kan4` abort fires as soon as the fourth kan's discard passes rather than on the turn
+after. Four players only — the 3-player variant needs nuki and its own wall.
+
 ## Identity
 
 `HELO.name` is either `NoName` (anonymous, 一般 only, no stats) or an ID string that the
