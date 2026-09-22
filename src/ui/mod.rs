@@ -1097,6 +1097,10 @@ impl eframe::App for App {
                 }
             }
         }
+        // scripted keys arrive through raw_input_hook, so there has to be a frame to hook
+        if self.keys_script.as_ref().is_some_and(|s| s.next < s.steps.len()) {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         if self.game.pending.is_some() {
             // the clock is ticking on screen, so keep it smooth
             ctx.request_repaint_after(Duration::from_millis(100));
