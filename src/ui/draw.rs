@@ -816,7 +816,9 @@ pub fn result_overlay(p: &Painter, lay: &Layout, g: &GameState) {
             if !a.dora.is_empty() || !a.ura.is_empty() {
                 let d: Vec<String> = a.dora.iter().map(|t| t.short()).collect();
                 let u: Vec<String> = a.ura.iter().map(|t| t.short()).collect();
-                line(p, &mut y, format!("ドラ表示 {}   裏 {}", d.join(" "), u.join(" ")), TEXT_DIM, fs * 0.9);
+                // the ura only exists when the winner was in riichi
+                let ura = if u.is_empty() { String::new() } else { format!("   裏ドラ {}", u.join(" ")) };
+                line(p, &mut y, format!("ドラ表示 {}{ura}", d.join(" ")), TEXT_DIM, fs * 0.9);
             }
             y += fs * 0.4;
             for seat in 0..4u8 {
