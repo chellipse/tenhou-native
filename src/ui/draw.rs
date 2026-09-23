@@ -53,10 +53,15 @@ pub fn fm(size: f32) -> FontId {
 fn fit(p: &Painter, s: &str, mut font: FontId, max_w: f32) -> FontId {
     let w = p.layout_no_wrap(names::g(s), font.clone(), TEXT).size().x;
     if w > max_w && w > 0.0 {
-        font.size *= max_w / w;
+        // A window caught mid-resize can leave no room at all, or less than none; a font
+        // size of zero or below panics in epaint, so shrink no further than unreadable.
+        font.size = (font.size * max_w / w).max(MIN_FONT);
     }
     font
 }
+
+/// The smallest size `fit` will shrink a label to.
+const MIN_FONT: f32 = 2.0;
 
 /// A small filled badge whose box is measured from the text, so it holds together at any
 /// text scale. The label is drawn as given, without the glossary.
