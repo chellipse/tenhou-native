@@ -178,6 +178,8 @@ pub struct App {
     auto_win: bool,
     /// Cached per-frame analysis (info panel, furiten warnings), rebuilt when the hand changes.
     analysis: Analysis,
+    /// Our discards measured against the fastest ones, for the top-left panel.
+    efficiency: draw::Efficiency,
     /// Last known game id for rejoining after a disconnect.
     rejoin_gpid: Option<String>,
     /// Wall-clock of an automatic reconnect attempt, so we don't spin.
@@ -227,6 +229,7 @@ impl App {
             auto_discard: false,
             auto_win: false,
             analysis: Analysis::default(),
+            efficiency: draw::Efficiency::default(),
             rejoin_gpid: None,
             reconnect_at: None,
         }
@@ -254,11 +257,49 @@ impl App {
 
     /// Send an in-game action and stop showing the prompt for it.
     fn act(&mut self, msg: ClientMsg) {
+        if let ClientMsg::Discard(t) = msg {
+            self.review_discard(t);
+        }
         self.send(msg);
         self.game.spend_clock();
         self.game.pending = None;
         self.mode = Mode::Normal;
         self.confirm_armed = false;
+    }
+
+    /// Measure a discard we are making against the fastest one we had, using only what we can
+    /// see: our tiles, the ponds, the melds and the dora indicators. Speed alone, one draw
+    /// ahead; value, yaku and safety do not enter into it. After riichi there is no choice to
+    /// judge, so those discards are left out.
+    fn review_discard(&mut self, t: Tile) {
+        let g = &self.game;
+        if g.players[0].riichi {
+            return;
+        }
+        let all = g.all_tiles();
+        let c = counts(&all);
+        let melds = g.players[0].melds.iter().filter(|m| m.kind != MeldKind::Nuki).count();
+        let visible = g.visible_counts();
+        let mut unseen: [u8; 34] = std::array::from_fn(|k| 4u8.saturating_sub(visible[k]));
+        if g.player_count == 3 {
+            // no 2m-8m in a three-player set
+            unseen[1..8].fill(0);
+        }
+        let open = |k: u8| all.iter().any(|x| x.kind() == k && g.discard_block(*x).is_none());
+        let cuts = hand::cuts(&c, melds, &unseen, open);
+        let (Some(best), Some(ours)) = (cuts.first().copied(), cuts.iter().find(|x| x.kind == t.kind()).copied()) else {
+            return;
+        };
+        let review = draw::CutReview {
+            turn: g.players[0].discards.len() + 1,
+            tile: t,
+            ours,
+            best: cuts.iter().filter(|x| x.as_fast_as(&best)).map(|x| x.kind).collect(),
+            best_cut: best,
+        };
+        self.efficiency.game.1 += 1;
+        self.efficiency.game.0 += u32::from(review.ok());
+        self.efficiency.hand.push(review);
     }
 
     fn pick(&mut self, pick: Pick) {
@@ -347,11 +388,13 @@ impl App {
                 self.send(ClientMsg::Gok);
                 self.queued = None;
                 self.rejoin_gpid = None;
+                self.efficiency = draw::Efficiency::default();
                 self.status = "game found".into();
             }
             ServerMsg::Taikyoku { .. } => self.send(ClientMsg::NextReady),
             ServerMsg::Init(_) => {
                 self.reset_selection();
+                self.efficiency.hand.clear();
                 self.mode = Mode::Normal;
                 self.result_shown_at = None;
                 self.status.clear();
@@ -1407,6 +1450,7 @@ impl eframe::App for App {
                             furiten_now: self.analysis.furiten_now,
                             info: &self.analysis.info,
                             offers: &offers,
+                            efficiency: &self.efficiency,
                         };
                         draw::table(ui.painter(), &lay, &view);
                         if let Mode::Menu { title, options, cursor } = &self.mode {

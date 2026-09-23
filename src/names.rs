@@ -81,6 +81,10 @@ const GLOSSARY: &[(&str, &str)] = &[
     ("鳴き・和了を受ける", "take the call or win on offer"),
     ("終局後", "after the game"),
     ("一つなら即決、複数なら選ぶ", "at once if only one, else choose"),
+    // discard review
+    ("牌効率", "efficiency"), ("この局", "this hand"), ("通算", "game"), ("巡目", "turn"),
+    ("最善", "best"), ("向聴戻し", "a step back"), ("受け入れ", "ukeire"), ("打牌", "your cut"),
+    ("ミス", "misses"),
     ("もう一度でツモ切り", "again to tsumogiri"),
     ("リプレイモード: どれかを選ぶと記録が再生されます", "replay mode: pick any table"),
     ("この対局はこのPCの中だけで進みます", "played entirely on this machine"),

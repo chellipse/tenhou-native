@@ -56,23 +56,6 @@ impl View<'_> {
     }
 }
 
-/// Shanten and ukeire of a concealed hand with `melded` sets already down.
-fn shape(c: &[u8; 34], melded: usize, unseen: &[u8; 34]) -> (i8, u32) {
-    let s = hand::shanten(c, melded);
-    let mut c = *c;
-    let mut ukeire = 0;
-    for k in 0..34 {
-        if c[k] < 4 && unseen[k] > 0 {
-            c[k] += 1;
-            if hand::shanten(&c, melded) < s {
-                ukeire += unseen[k] as u32;
-            }
-            c[k] -= 1;
-        }
-    }
-    (s, ukeire)
-}
-
 /// How likely a tile is to deal in, ignoring what we know about the wait: 0 is safest.
 fn danger(v: &View, kind: u8) -> u8 {
     if v.safe[kind as usize] {
@@ -103,7 +86,7 @@ pub fn discard(v: &View) -> Tile {
         }
         let mut after = c;
         after[k as usize] -= 1;
-        let (s, u) = shape(&after, melded, &v.unseen);
+        let (s, u) = hand::ukeire(&after, melded, &v.unseen);
         // the cheapest copy is the one we would actually part with
         let value = v.hand.iter().filter(|t| t.kind() == k).map(|t| v.value_of(&[*t])).min().unwrap_or(0);
         cands.push((k, s, u, danger(v, k), value));
@@ -150,7 +133,7 @@ pub fn choose_call(v: &View, options: &[CallOption]) -> Option<usize> {
             }
             c[k] -= 1;
         }
-        let (s, u) = shape(&c, melded + 1, &v.unseen);
+        let (s, u) = hand::ukeire(&c, melded + 1, &v.unseen);
         if s >= before || !worth_opening(v, o, s) {
             continue;
         }

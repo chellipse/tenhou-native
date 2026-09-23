@@ -100,6 +100,17 @@ menu it opens lists every option — ending with スルー (pass) when it is a c
   tile you called, plus the far end of the run when your two tiles were consecutive — marked
   喰替), and every tile but the drawn one once your riichi is live. Neither is enforced by the
   server, so the client is the only guard; see `docs/tenhou-protocol.md`.
+- **Discard review** (left, under the left player's name): after each discard, whether it was
+  the fastest one you had — 最善 — or what was. Fastest means the fewest steps from tenpai
+  (shanten), then the most unseen tiles that would take you a step closer (ukeire), the same
+  measure Tenhou's 牌理 tool uses. It is judged only on what you could see when you threw:
+  your tiles, the ponds, the melds and the dora indicators. A miss shows your tile against the
+  best ones with the shanten and tile count of each, and is either 向聴戻し (you went a step
+  back) or 受け入れ -N (same distance, N fewer tiles to improve with). Earlier misses in the
+  hand are listed below it, with a count for the hand and for the game. It is speed alone and
+  one draw deep: it knows nothing of hand value, yaku, safety or shape beyond the next draw,
+  so a deliberate slower cut for value or defence will show as a miss. Discards after riichi
+  are not reviewed, since there is no choice to make.
 
 ## Offline play
 

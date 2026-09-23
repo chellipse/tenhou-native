@@ -5,6 +5,7 @@ use super::canvas::{Canvas, Rot, upright_rect};
 use super::face::{self, TileStyle};
 use crate::clock::{Clock, Tick};
 use crate::game::{DiscardBlock, GameState, PendingKind, Phase, RoundResult};
+use crate::hand;
 use crate::meld::{Meld, MeldKind};
 use crate::names;
 use crate::tile::{Tile, wind_glyph};
@@ -216,6 +217,33 @@ pub struct OfferButton {
     pub quiet: bool,
 }
 
+/// How one of our discards compared with the fastest discard we had, judged on what we
+/// could see when we made it.
+#[derive(Clone, Debug)]
+pub struct CutReview {
+    /// Which of our discards this was in the hand, from one: the 巡目.
+    pub turn: usize,
+    pub tile: Tile,
+    pub ours: hand::Cut,
+    /// Every kind that was as fast as the fastest.
+    pub best: Vec<u8>,
+    pub best_cut: hand::Cut,
+}
+
+impl CutReview {
+    pub fn ok(&self) -> bool {
+        self.ours.as_fast_as(&self.best_cut)
+    }
+}
+
+/// Discard reviews for the top-left panel: this hand's, and a running count for the game.
+#[derive(Default)]
+pub struct Efficiency {
+    pub hand: Vec<CutReview>,
+    /// Fastest discards made, out of discards reviewed, over the whole game.
+    pub game: (u32, u32),
+}
+
 /// One wait for the info panel.
 pub struct WaitInfo {
     pub kind: u8,
@@ -251,6 +279,7 @@ pub struct View<'a> {
     pub info: &'a Info,
     /// What we could do besides discarding, as buttons above the hand.
     pub offers: &'a [OfferButton],
+    pub efficiency: &'a Efficiency,
 }
 
 pub fn table(p: &Painter, lay: &Layout, v: &View) {
@@ -269,6 +298,112 @@ pub fn table(p: &Painter, lay: &Layout, v: &View) {
         clock_box(p, lay, v, c, &t);
     }
     offer_bar(p, lay, v);
+    efficiency_panel(p, lay, v.efficiency);
+}
+
+fn shanten_label(s: i8) -> String {
+    match s {
+        ..=-1 => "和了".into(),
+        0 => "テンパイ".into(),
+        n => format!("{n}向聴"),
+    }
+}
+
+/// Left side, under the left player's name: how our last discard compared with the fastest
+/// one, what the fastest was, and this hand's earlier misses. Written after the discard is
+/// made, from what we could see then.
+fn efficiency_panel(p: &Painter, lay: &Layout, e: &Efficiency) {
+    let Some(last) = e.hand.last() else { return };
+    // on-screen size, like the info panel
+    let fs = 15.0 * text_scale();
+    let ts = lay.small * 0.8;
+    let pad = fs * 0.8;
+    let font = FontId::proportional(fs);
+    let small = FontId::proportional(fs * 0.85);
+    let width = |s: &str, f: &FontId| p.layout_no_wrap(names::g(s), f.clone(), TEXT).size().x;
+
+    let hand_ok = e.hand.iter().filter(|r| r.ok()).count();
+    let title = "牌効率";
+    let tally = format!("この局 {hand_ok}/{}   通算 {}/{}", e.hand.len(), e.game.0, e.game.1);
+    let verdict = if last.ok() {
+        ("最善".to_string(), LEGAL)
+    } else if last.ours.shanten > last.best_cut.shanten {
+        ("向聴戻し".to_string(), CLAIM)
+    } else {
+        (format!("受け入れ -{}枚", last.best_cut.ukeire - last.ours.ukeire), CLAIM)
+    };
+    let head = format!("{}巡目", last.turn);
+    let detail = |c: &hand::Cut| format!("{}  {}枚", shanten_label(c.shanten), c.ukeire);
+    let ours = detail(&last.ours);
+    let best_text = detail(&last.best_cut);
+    let misses: Vec<String> = e.hand[..e.hand.len() - 1]
+        .iter()
+        .filter(|r| !r.ok())
+        .map(|r| format!("{}巡目 {}→{}", r.turn, r.tile.short(), crate::tile::short_of_kind(r.best[0], false)))
+        .collect();
+    let misses = if misses.is_empty() { None } else { Some(format!("ミス  {}", misses.join("  "))) };
+
+    let label_w = width("打牌", &font).max(width("最善", &font)) + fs * 0.6;
+    let best_tiles = last.best.len().min(5) as f32;
+    let row_w = |n: f32, text: &str| label_w + n * (ts.x + 2.0) + fs * 0.6 + width(text, &font);
+    let mut w = width(title, &FontId::proportional(fs * 1.1))
+        .max(width(&tally, &small))
+        .max(width(&head, &font) + fs + width(&verdict.0, &font))
+        .max(row_w(1.0, &ours));
+    if !last.ok() {
+        w = w.max(row_w(best_tiles, &best_text));
+    }
+    // The corner above belongs to the top and left players' names, so the panel sits under
+    // the left player's name, beside their hand, and stops short of it; the misses shrink
+    // to fit rather than widen it.
+    let fr = lay.frame(3);
+    let bh = lay.back();
+    let top = fr.point(lay.hand_row_x0() - bh.x * 0.5, lay.hand_row_y()).y;
+    let right = fr.point(0.0, lay.hand_row_y() + bh.y).x - lay.gap;
+    let space = right - lay.rect.left() - lay.gap;
+    // too small a window to say anything legible: better nothing than a crushed box
+    if space < pad * 2.0 + label_w + ts.x * 2.0 + fs * 6.0 {
+        return;
+    }
+    w = (w + pad * 2.0).min(space);
+    let line = fs * 1.5;
+    let row = ts.y.max(line) + fs * 0.3;
+    let h = pad * 2.0 + line * 3.0 + row * if last.ok() { 1.0 } else { 2.0 } + if misses.is_some() { line } else { 0.0 };
+    let r = Rect::from_min_size(pos2(lay.rect.left() + lay.gap, top), vec2(w, h));
+    let edge = if last.ok() { Color32::from_white_alpha(30) } else { CLAIM };
+    p.rect(r, CornerRadius::same(8), PANEL, Stroke::new(1.0, edge), StrokeKind::Inside);
+
+    let x = r.left() + pad;
+    let room = r.width() - pad * 2.0;
+    let mut y = r.top() + pad + line * 0.5;
+    gt(p, pos2(x, y), Align2::LEFT_CENTER, title, FontId::proportional(fs * 1.1), CURSOR);
+    y += line;
+    let head_r = gt(p, pos2(x, y), Align2::LEFT_CENTER, &head, font.clone(), TEXT);
+    gt(p, pos2(head_r.right() + fs, y), Align2::LEFT_CENTER, &verdict.0, font.clone(), verdict.1);
+    y += line * 0.5 + row * 0.5;
+
+    let tiles_row = |y: f32, label: &str, tiles: &[Tile], text: &str, color: Color32| {
+        gt(p, pos2(x, y), Align2::LEFT_CENTER, label, font.clone(), TEXT_DIM);
+        let mut tx = x + label_w;
+        for t in tiles {
+            tile(p, Rect::from_min_size(pos2(tx, y - ts.y / 2.0), ts), Some(*t), lay.style, TileOpts::default());
+            tx += ts.x + 2.0;
+        }
+        let rest = r.right() - pad - (tx + fs * 0.6);
+        gt(p, pos2(tx + fs * 0.6, y), Align2::LEFT_CENTER, text, fit(p, text, font.clone(), rest), color);
+    };
+    tiles_row(y, "打牌", &[last.tile], &ours, if last.ok() { TEXT } else { CLAIM });
+    if !last.ok() {
+        y += row;
+        let best: Vec<Tile> = last.best.iter().take(5).map(|k| Tile(k * 4 + 1)).collect();
+        tiles_row(y, "最善", &best, &best_text, LEGAL);
+    }
+    y += row * 0.5 + line * 0.5;
+    if let Some(m) = misses {
+        gt(p, pos2(x, y), Align2::LEFT_CENTER, &m, fit(p, &m, small.clone(), room), TEXT_DIM);
+        y += line;
+    }
+    gt(p, pos2(x, y), Align2::LEFT_CENTER, &tally, fit(p, &tally, small, room), TEXT_DIM);
 }
 
 /// The calls, wins and declarations on offer, as a row of large buttons ending at the right

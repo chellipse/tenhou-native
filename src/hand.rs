@@ -100,6 +100,56 @@ pub fn shanten(counts: &[u8; 34], melds: usize) -> i8 {
     best
 }
 
+/// Shanten and ukeire of `c` with `melds` sets down: how far the hand is from tenpai, and how
+/// many of the `unseen` tiles would bring it a step closer (or win, from tenpai).
+pub fn ukeire(c: &[u8; 34], melds: usize, unseen: &[u8; 34]) -> (i8, u32) {
+    let s = shanten(c, melds);
+    let mut c = *c;
+    let mut n = 0;
+    for k in 0..34 {
+        if c[k] < 4 && unseen[k] > 0 {
+            c[k] += 1;
+            if shanten(&c, melds) < s {
+                n += unseen[k] as u32;
+            }
+            c[k] -= 1;
+        }
+    }
+    (s, n)
+}
+
+/// One possible discard, judged on speed alone: the shanten it leaves and the ukeire after it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Cut {
+    pub kind: u8,
+    pub shanten: i8,
+    pub ukeire: u32,
+}
+
+impl Cut {
+    /// As fast as `other`: no further from tenpai, and as many tiles to get closer.
+    pub fn as_fast_as(&self, other: &Cut) -> bool {
+        self.shanten <= other.shanten && (self.shanten < other.shanten || self.ukeire >= other.ukeire)
+    }
+}
+
+/// Every discard from `c` (a hand holding a tile to throw) that `allowed` lets us make, one per
+/// kind, fastest first: fewest shanten, then the most unseen tiles that improve the hand. This is
+/// the usual measure of tile efficiency; it looks one draw ahead and knows nothing of value.
+pub fn cuts(c: &[u8; 34], melds: usize, unseen: &[u8; 34], allowed: impl Fn(u8) -> bool) -> Vec<Cut> {
+    let mut v: Vec<Cut> = (0..34u8)
+        .filter(|&k| c[k as usize] > 0 && allowed(k))
+        .map(|k| {
+            let mut after = *c;
+            after[k as usize] -= 1;
+            let (shanten, ukeire) = ukeire(&after, melds, unseen);
+            Cut { kind: k, shanten, ukeire }
+        })
+        .collect();
+    v.sort_by_key(|c| (c.shanten, std::cmp::Reverse(c.ukeire), c.kind));
+    v
+}
+
 fn chiitoi_shanten(c: &[u8; 34]) -> i8 {
     let pairs = c.iter().filter(|&&x| x >= 2).count() as i8;
     let kinds = c.iter().filter(|&&x| x >= 1).count() as i8;
@@ -197,6 +247,51 @@ mod tests {
             c[k as usize] += 1;
         }
         c
+    }
+
+    /// Four of everything unseen, less what the hand itself holds.
+    fn unseen_but(c: &[u8; 34]) -> [u8; 34] {
+        std::array::from_fn(|k| 4 - c[k])
+    }
+
+    #[test]
+    fn the_fastest_cut_throws_the_isolated_tile() {
+        // 123456789m 11p 57p 9s: the 9s leaves tenpai on the 6p, anything else goes back a step
+        let c = counts_from(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 13, 15, 26]);
+        let cuts = cuts(&c, 0, &unseen_but(&c), |_| true);
+        assert_eq!(cuts[0], Cut { kind: 26, shanten: 0, ukeire: 4 });
+        assert!(cuts[1..].iter().all(|x| !x.as_fast_as(&cuts[0])));
+    }
+
+    #[test]
+    fn ukeire_counts_only_tiles_still_unseen() {
+        // the same tenpai with every 6p already on the table: still tenpai, nothing to draw
+        let c = counts_from(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 13, 15]);
+        let mut unseen = unseen_but(&c);
+        unseen[14] = 0;
+        assert_eq!(ukeire(&c, 0, &unseen), (0, 0));
+    }
+
+    #[test]
+    fn a_wider_wait_beats_a_narrower_one_at_the_same_shanten() {
+        // 2345m 9m 456p 789s 11z 4z, one step from tenpai whichever floater goes. Throwing
+        // the 北 or the 9m keeps the 2345m block, which almost any manzu improves; throwing
+        // the 2m leaves only the two floaters to pair up or connect to
+        let c = counts_from(&[1, 2, 3, 4, 8, 12, 13, 14, 24, 25, 26, 27, 27, 30]);
+        let cuts = cuts(&c, 0, &unseen_but(&c), |_| true);
+        let best = cuts[0];
+        assert!([8, 30].contains(&best.kind), "{cuts:?}");
+        let two = cuts.iter().find(|x| x.kind == 1).unwrap();
+        assert!(best.as_fast_as(two) && !two.as_fast_as(&best), "{cuts:?}");
+    }
+
+    #[test]
+    fn barred_tiles_are_not_candidates() {
+        let c = counts_from(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 13, 15, 26]);
+        let cuts = cuts(&c, 0, &unseen_but(&c), |k| k != 26);
+        assert!(cuts.iter().all(|x| x.kind != 26));
+        // one candidate per kind held: 1-9m, 1p, 5p, 7p, and the barred 9s left out
+        assert_eq!(cuts.len(), 12);
     }
 
     #[test]
