@@ -588,7 +588,8 @@ impl GameState {
     pub fn visible_counts(&self) -> [u8; 34] {
         let mut c = counts(&self.all_tiles());
         for p in &self.players {
-            for d in &p.discards {
+            // a called discard stays in the pond, greyed, but it is counted with the meld
+            for d in p.discards.iter().filter(|d| !d.called) {
                 c[d.tile.kind() as usize] += 1;
             }
             for m in &p.melds {
@@ -785,6 +786,15 @@ mod tests {
 
     fn kinds(m: &Meld) -> Vec<String> {
         kuikae_kinds(m).iter().map(|k| crate::tile::short_of_kind(*k, false)).collect()
+    }
+
+    #[test]
+    fn a_called_discard_is_seen_once() {
+        let mut g = GameState::default();
+        let pon = call(MeldKind::Pon, "5p5p5p", 2);
+        g.players[1].discards.push(Discard { tile: pon.called.unwrap(), tsumogiri: false, riichi: false, called: true });
+        g.players[2].melds.push(pon);
+        assert_eq!(g.visible_counts()[13], 3);
     }
 
     #[test]

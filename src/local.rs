@@ -990,7 +990,8 @@ impl<'a> Game<'a> {
         s.hand.iter().for_each(&mut take);
         for p in &self.seats {
             p.pond.iter().for_each(&mut take);
-            p.melds.iter().flat_map(|m| m.tiles.iter()).for_each(&mut take);
+            // a claimed tile stays in its pond, where it has been counted already
+            p.melds.iter().flat_map(|m| m.tiles.iter().filter(move |t| Some(**t) != m.called)).for_each(&mut take);
         }
         self.dora_indicators().iter().for_each(&mut take);
         let mut dora = [0u8; 34];
