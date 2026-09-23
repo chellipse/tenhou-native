@@ -1599,7 +1599,7 @@ fn install_fonts(ctx: &egui::Context) {
 }
 
 fn find_cjk_font() -> Option<(String, u32)> {
-    if let Ok(p) = std::env::var("MAHJONG_FONT") {
+    if let Ok(p) = std::env::var("TENHOU_FONT") {
         return Some((p, 0));
     }
     let candidates = ["Noto Sans CJK JP", "Noto Sans JP", "Source Han Sans JP", "IPAGothic", "VL Gothic", ":lang=ja"];

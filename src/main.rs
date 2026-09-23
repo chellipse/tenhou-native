@@ -113,8 +113,8 @@ fn main() -> eframe::Result {
         press: args.press,
     };
     let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]).with_title("天鳳 / mahjong"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]).with_title("天鳳 / tenhou-native"),
         ..Default::default()
     };
-    eframe::run_native("mahjong", native, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, opts)))))
+    eframe::run_native("tenhou-native", native, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, opts)))))
 }

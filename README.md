@@ -1,8 +1,9 @@
-# mahjong
+# tenhou-native
 
 A keyboard-only desktop client for playing riichi mahjong on [tenhou.net](https://tenhou.net/),
 talking directly to the server the official web client (tenhou.net/3/) uses. Written in Rust
-with egui.
+with egui. An unofficial, third-party client: not made, endorsed or supported by Tenhou or
+its operator, C-EGG.
 
 ```
 nix develop
@@ -13,7 +14,7 @@ cargo run -- --join 7 --autoplay                       # smoke test against the 
 cargo run -- --replay fixtures/testplay-4p-tonpuu.log  # replay a recorded game offline
 ```
 
-Needs a CJK font. Noto Sans CJK is found through `fc-match`; override with `MAHJONG_FONT=/path/to/font.ttf`.
+Needs a CJK font. Noto Sans CJK is found through `fc-match`; override with `TENHOU_FONT=/path/to/font.ttf`.
 
 The tile faces are FluffyStuff's [riichi-mahjong-tiles](https://github.com/FluffyStuff/riichi-mahjong-tiles),
 the artwork of a standard Japanese set, public domain (`assets/tiles/LICENSE.md`), with the

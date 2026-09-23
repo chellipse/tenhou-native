@@ -124,7 +124,7 @@ pub fn local(opts: crate::local::Options, ctx: egui::Context) -> Link {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = std_mpsc::channel();
     std::thread::Builder::new()
-        .name("mahjong-local".into())
+        .name("tenhou-native-local".into())
         .spawn(move || crate::local::run(opts, cmd_rx, ev_tx, ctx))
         .expect("spawn local game thread");
     Link { tx: cmd_tx, rx: ev_rx }
