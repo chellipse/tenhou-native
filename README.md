@@ -178,3 +178,8 @@ with the game id and the server replays the table state.
 - `src/score.rs` yaku detection, fu and points with a full breakdown (Tenhou rules)
 - `src/ui/` egui app and table painting; `src/ui/art.rs` renders the tile faces from `assets/tiles/`
 - `tools/tenhou_probe.py` dependency-free protocol probe that can also record fixtures
+
+## License
+
+The code is MIT licensed; see [LICENSE](LICENSE). The tile artwork under `assets/tiles/` is
+public domain; see `assets/tiles/LICENSE.md`.
