@@ -107,7 +107,13 @@ menu it opens lists every option — ending with スルー (pass) when it is a c
   measure Tenhou's 牌理 tool uses. It is judged only on what you could see when you threw:
   your tiles, the ponds, the melds and the dora indicators. A miss shows your tile against the
   best ones with the shanten and tile count of each, and is either 向聴戻し (you went a step
-  back) or 受け入れ -N (same distance, N fewer tiles to improve with). Earlier misses in the
+  back) or 受け入れ -N (same distance, N fewer tiles to improve with). Under a miss is the
+  working: every improving draw, each with how many are still unseen, split into those only
+  your cut takes (打牌だけ), those only the best takes (最善だけ) and those both take (共通), so
+  your count is 共通 + 打牌だけ and the best's is 共通 + 最善だけ. A draw marked ×0 would help
+  but all of it is in sight. When shanten is counted as seven pairs or thirteen orphans rather
+  than four sets and a pair, the form is named beside it. If the window is short, the shared
+  draws, then all of them, are cut down to their sums. Earlier misses in the
   hand are listed below it, with a count for the hand and for the game. It is speed alone and
   one draw deep: it knows nothing of hand value, yaku, safety or shape beyond the next draw,
   so a deliberate slower cut for value or defence will show as a miss. Discards after riichi

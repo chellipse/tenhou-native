@@ -225,9 +225,20 @@ pub struct CutReview {
     pub turn: usize,
     pub tile: Tile,
     pub ours: hand::Cut,
+    pub ours_leave: Leave,
     /// Every kind that was as fast as the fastest.
     pub best: Vec<u8>,
     pub best_cut: hand::Cut,
+    /// Hand analysis after discarding `best[0]`.
+    pub best_leave: Leave,
+}
+
+/// A discard's special form, if it determines shanten, and improving draws with unseen counts.
+/// Counts sum to ukeire.
+#[derive(Clone, Debug, Default)]
+pub struct Leave {
+    pub form: Option<&'static str>,
+    pub draws: Vec<(u8, u8)>,
 }
 
 impl CutReview {
@@ -309,6 +320,9 @@ fn shanten_label(s: i8) -> String {
     }
 }
 
+/// Improving draws with unseen counts, a label, and a display colour.
+type DrawGroup<'a> = (&'a str, Vec<(u8, u8)>, Color32);
+
 /// Left side, under the left player's name: how our last discard compared with the fastest
 /// one, what the fastest was, and this hand's earlier misses. Written after the discard is
 /// made, from what we could see then.
@@ -333,9 +347,12 @@ fn efficiency_panel(p: &Painter, lay: &Layout, e: &Efficiency) {
         (format!("受け入れ -{}枚", last.best_cut.ukeire - last.ours.ukeire), CLAIM)
     };
     let head = format!("{}巡目", last.turn);
-    let detail = |c: &hand::Cut| format!("{}  {}枚", shanten_label(c.shanten), c.ukeire);
-    let ours = detail(&last.ours);
-    let best_text = detail(&last.best_cut);
+    let detail = |c: &hand::Cut, l: &Leave| {
+        let form = l.form.map(|f| format!(" {f}")).unwrap_or_default();
+        format!("{}{form}  {}枚", shanten_label(c.shanten), c.ukeire)
+    };
+    let ours = detail(&last.ours, &last.ours_leave);
+    let best_text = detail(&last.best_cut, &last.best_leave);
     let misses: Vec<String> = e.hand[..e.hand.len() - 1]
         .iter()
         .filter(|r| !r.ok())
@@ -350,12 +367,30 @@ fn efficiency_panel(p: &Painter, lay: &Layout, e: &Efficiency) {
         .max(width(&tally, &small))
         .max(width(&head, &font) + fs + width(&verdict.0, &font))
         .max(row_w(1.0, &ours));
+    // Unseen counts are independent of the discard. Each cut's ukeire is the shared sum
+    // plus its exclusive sum; the ukeire deficit is the difference between exclusive sums.
+    let takes = |l: &Leave, k: u8| l.draws.iter().any(|&(x, _)| x == k);
+    let split = |a: &Leave, b: &Leave, both: bool| -> Vec<(u8, u8)> {
+        a.draws.iter().copied().filter(|&(k, _)| takes(b, k) == both).collect()
+    };
+    let groups: Vec<DrawGroup> = if last.ok() {
+        Vec::new()
+    } else {
+        let (o, b) = (&last.ours_leave, &last.best_leave);
+        vec![("打牌だけ", split(o, b, false), CLAIM), ("最善だけ", split(b, o, false), LEGAL), ("共通", split(b, o, true), TEXT_DIM)]
+    };
+    let group_head = |g: &DrawGroup| format!("{}  {}枚", g.0, g.1.iter().map(|&(_, n)| n as u32).sum::<u32>());
+    let chip_w = ts.x + 2.0 + width("×4", &small) + fs * 0.5;
+    let drow = ts.y + fs * 0.3;
+    let indent = fs;
     if !last.ok() {
         w = w.max(row_w(best_tiles, &best_text));
     }
-    // The corner above belongs to the top and left players' names, so the panel sits under
-    // the left player's name, beside their hand, and stops short of it; the misses shrink
-    // to fit rather than widen it.
+    for g in &groups {
+        w = w.max(width(&group_head(g), &small)).max(indent + g.1.len().min(8) as f32 * chip_w);
+    }
+    // Keep the panel below the top and left players' names and beside the left player's hand.
+    // Shrink miss text and wrap draws to fit the available width.
     let fr = lay.frame(3);
     let bh = lay.back();
     let top = fr.point(lay.hand_row_x0() - bh.x * 0.5, lay.hand_row_y()).y;
@@ -368,7 +403,18 @@ fn efficiency_panel(p: &Painter, lay: &Layout, e: &Efficiency) {
     w = (w + pad * 2.0).min(space);
     let line = fs * 1.5;
     let row = ts.y.max(line) + fs * 0.3;
-    let h = pad * 2.0 + line * 3.0 + row * if last.ok() { 1.0 } else { 2.0 } + if misses.is_some() { line } else { 0.0 };
+    let per_line = ((w - pad * 2.0 - indent) / chip_w).floor().max(1.0) as usize;
+    let lines_of = |n: usize| n.div_ceil(per_line) as f32;
+    let h = pad * 2.0
+        + line * (3 + groups.len()) as f32
+        + row * if last.ok() { 1.0 } else { 2.0 }
+        + if misses.is_some() { line } else { 0.0 };
+    // Keep draw lists above the player's hand: hide shared draws first, then all draws.
+    // Retain group sums when draws are hidden.
+    let floor = lay.hand_tile_rect(0, 13).top() - lay.gap;
+    let chips = |upto: usize| groups.iter().take(upto).map(|g| drow * lines_of(g.1.len())).sum::<f32>();
+    let with_chips = [3, 2, 0].into_iter().find(|&n| top + h + chips(n) <= floor).unwrap_or(0);
+    let h = h + chips(with_chips);
     let r = Rect::from_min_size(pos2(lay.rect.left() + lay.gap, top), vec2(w, h));
     let edge = if last.ok() { Color32::from_white_alpha(30) } else { CLAIM };
     p.rect(r, CornerRadius::same(8), PANEL, Stroke::new(1.0, edge), StrokeKind::Inside);
@@ -399,6 +445,25 @@ fn efficiency_panel(p: &Painter, lay: &Layout, e: &Efficiency) {
         tiles_row(y, "最善", &best, &best_text, LEGAL);
     }
     y += row * 0.5 + line * 0.5;
+    for (i, g) in groups.iter().enumerate() {
+        let head = group_head(g);
+        gt(p, pos2(x, y), Align2::LEFT_CENTER, &head, fit(p, &head, small.clone(), room), g.2);
+        y += line * 0.5;
+        if i < with_chips {
+            for (j, &(k, n)) in g.1.iter().enumerate() {
+                let cx = x + indent + (j % per_line) as f32 * chip_w;
+                let cy = y + drow * ((j / per_line) as f32 + 0.5);
+                // Exhausted improving kinds remain visible with zero counts.
+                let dead = n == 0;
+                let opts = TileOpts { dim: dead, ..Default::default() };
+                tile(p, Rect::from_min_size(pos2(cx, cy - ts.y / 2.0), ts), Some(Tile(k * 4 + 1)), lay.style, opts);
+                let color = if dead { TEXT_DIM.gamma_multiply(0.6) } else { g.2 };
+                p.text(pos2(cx + ts.x + 2.0, cy), Align2::LEFT_CENTER, format!("×{n}"), small.clone(), color);
+            }
+            y += drow * lines_of(g.1.len());
+        }
+        y += line * 0.5;
+    }
     if let Some(m) = misses {
         gt(p, pos2(x, y), Align2::LEFT_CENTER, &m, fit(p, &m, small.clone(), room), TEXT_DIM);
         y += line;

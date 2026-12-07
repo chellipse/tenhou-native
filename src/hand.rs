@@ -103,19 +103,41 @@ pub fn shanten(counts: &[u8; 34], melds: usize) -> i8 {
 /// Shanten and ukeire of `c` with `melds` sets down: how far the hand is from tenpai, and how
 /// many of the `unseen` tiles would bring it a step closer (or win, from tenpai).
 pub fn ukeire(c: &[u8; 34], melds: usize, unseen: &[u8; 34]) -> (i8, u32) {
+    (shanten(c, melds), improving(c, melds, unseen).iter().map(|&(_, n)| n as u32).sum())
+}
+
+/// Tile kinds that reduce shanten for `c`, including winning draws, with their `unseen` counts.
+/// Counts sum to ukeire; exhausted kinds remain listed with zero counts.
+pub fn improving(c: &[u8; 34], melds: usize, unseen: &[u8; 34]) -> Vec<(u8, u8)> {
     let s = shanten(c, melds);
     let mut c = *c;
-    let mut n = 0;
+    let mut out = Vec::new();
     for k in 0..34 {
-        if c[k] < 4 && unseen[k] > 0 {
+        if c[k] < 4 {
             c[k] += 1;
             if shanten(&c, melds) < s {
-                n += unseen[k] as u32;
+                out.push((k as u8, unseen[k]));
             }
             c[k] -= 1;
         }
     }
-    (s, n)
+    out
+}
+
+/// Seven pairs or thirteen orphans when its shanten is strictly lower than the standard form.
+pub fn special_form(c: &[u8; 34], melds: usize) -> Option<&'static str> {
+    let total: u32 = c.iter().map(|&x| x as u32).sum();
+    if melds > 0 || total < 13 {
+        return None;
+    }
+    let standard = standard_shanten(c, melds);
+    if kokushi_shanten(c) < standard.min(chiitoi_shanten(c)) {
+        Some("国士無双")
+    } else if chiitoi_shanten(c) < standard {
+        Some("七対子")
+    } else {
+        None
+    }
 }
 
 /// One possible discard, judged on speed alone: the shanten it leaves and the ukeire after it.
@@ -283,6 +305,28 @@ mod tests {
         assert!([8, 30].contains(&best.kind), "{cuts:?}");
         let two = cuts.iter().find(|x| x.kind == 1).unwrap();
         assert!(best.as_fast_as(two) && !two.as_fast_as(&best), "{cuts:?}");
+    }
+
+    #[test]
+    fn the_improving_draws_add_up_to_the_ukeire() {
+        // 123456789m 11p 57p: tenpai on 6p only, with two copies already seen.
+        let c = counts_from(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 13, 15]);
+        let mut unseen = unseen_but(&c);
+        unseen[14] = 2;
+        assert_eq!(improving(&c, 0, &unseen), vec![(14, 2)]);
+        assert_eq!(ukeire(&c, 0, &unseen), (0, 2));
+        // Exhausted 6p remains listed with a zero count.
+        unseen[14] = 0;
+        assert_eq!(improving(&c, 0, &unseen), vec![(14, 0)]);
+    }
+
+    #[test]
+    fn six_pairs_count_as_seven_pairs() {
+        // 11m 33m 55p 77p 99s 11z 2z: chiitoi tenpai, below standard-form shanten.
+        let c = counts_from(&[0, 0, 2, 2, 13, 13, 15, 15, 26, 26, 27, 27, 28]);
+        assert_eq!(special_form(&c, 0), Some("七対子"));
+        let plain = counts_from(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 13, 15]);
+        assert_eq!(special_form(&plain, 0), None);
     }
 
     #[test]

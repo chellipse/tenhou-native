@@ -290,12 +290,24 @@ impl App {
         let (Some(best), Some(ours)) = (cuts.first().copied(), cuts.iter().find(|x| x.kind == t.kind()).copied()) else {
             return;
         };
+        // Retain each cut's hand analysis for manual verification of the verdict.
+        let leave = |k: u8| {
+            let mut after = c;
+            after[k as usize] -= 1;
+            let mut draws = hand::improving(&after, melds, &unseen);
+            if g.player_count == 3 {
+                draws.retain(|&(k, _)| !(1..8).contains(&k));
+            }
+            draw::Leave { form: hand::special_form(&after, melds), draws }
+        };
         let review = draw::CutReview {
             turn: g.players[0].discards.len() + 1,
             tile: t,
             ours,
+            ours_leave: leave(ours.kind),
             best: cuts.iter().filter(|x| x.as_fast_as(&best)).map(|x| x.kind).collect(),
             best_cut: best,
+            best_leave: leave(best.kind),
         };
         self.efficiency.game.1 += 1;
         self.efficiency.game.0 += u32::from(review.ok());
